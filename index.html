@@ -444,16 +444,20 @@
 <div class="syn" id="syn" title="Synchronisation"><i></i></div>
 <div class="bulle" id="bulle"></div>
 
-<!-- Code parent -->
+<!-- Authentification Firebase -->
 <div class="modal" id="pinModal">
-  <div class="card" style="max-width:340px">
-    <h2>Code parent <button class="x" data-close="pinModal">×</button></h2>
-    <div class="dots" id="dots"><i></i><i></i><i></i><i></i></div>
-    <div class="pad" id="pad"></div>
-    <div class="err" id="pinErr"></div>
+  <div class="card" style="max-width:390px">
+    <h2><span id="authTitle">Connexion</span> <button class="x" data-close="pinModal">×</button></h2>
+    <div class="stack">
+      <div class="note" id="authNote"></div>
+      <input id="authEmail" type="email" placeholder="Adresse e-mail" autocomplete="off" autocapitalize="none">
+      <input id="authPassword" type="password" placeholder="Mot de passe Firebase" autocomplete="off">
+      <label id="authRememberRow" style="font-size:13px"><input id="authRemember" type="checkbox"> Mémoriser le compte parent sur mon appareil personnel</label>
+      <button class="btn plus" id="authGo">Se connecter</button>
+      <div class="err" id="authErr" aria-live="polite"></div>
+    </div>
   </div>
 </div>
-
 <!-- Temps oublié -->
 <div class="modal" id="oubliModal">
   <div class="card" style="max-width:380px">
@@ -576,16 +580,11 @@
     </div>
 
     <div class="sec2">
-      <h3>Synchro</h3>
-      <div class="stack">
-        <input id="sUrl" type="url" placeholder="https://xxxx-default-rtdb.europe-west1.firebasedatabase.app">
-        <input id="sCode" type="text" placeholder="Code famille (ex. maison-triton-7f3a)">
-        <div class="row">
-          <button class="btn plus" id="sSave" style="flex:1">Connecter</button>
-          <button class="btn" id="sOff">Couper</button>
-        </div>
-      </div>
-      <div class="note" id="sNote"></div>
+      <h3>Synchronisation sécurisée</h3>
+      <div class="note" id="adminState" aria-live="polite">Les réglages nécessitent une connexion Internet.</div>
+      <button class="btn" id="authLogout">Déconnecter cet appareil</button>
+      <h3>Devoirs hors ligne à valider</h3>
+      <div class="stack" id="pendingHomework"></div>
     </div>
 
     <div class="sec2">
@@ -601,14 +600,6 @@
       <div class="note" id="haNote"></div>
     </div>
 
-    <div class="sec2">
-      <h3>Code parent</h3>
-      <div class="row">
-        <input id="newPin" type="password" inputmode="numeric" maxlength="4" placeholder="Nouveau code (4 chiffres)" style="flex:1">
-        <button class="btn" id="savePin">Changer</button>
-      </div>
-      <div class="note" id="pinNote"></div>
-    </div>
 
     <div class="sec2">
       <h3>Réinitialisation</h3>
@@ -622,7 +613,7 @@
 
 <script>
 (function(){
-  var VERSION = '3.11';
+  var VERSION = '3.12';
   var KEY  = 'tempsEcran_state';
   var SKEY = 'tempsEcran_sync';
   var DKEY = 'tempsEcran_device';
@@ -697,7 +688,7 @@
              running:null, devRun:null, adjustments:[], sessions:[] };
   }
   function fresh(){
-    return { pin:'1234', twoKids:false, kids:[freshKid('Enfant 1'), freshKid('Enfant 2')],
+    return { twoKids:false, kids:[freshKid('Enfant 1'), freshKid('Enfant 2')],
              devices:{}, rev:1, updatedAt:Date.now(), by:DEV };
   }
 
@@ -763,7 +754,7 @@
     if (!d || typeof d !== 'object') return null;
     var ks = Array.isArray(d.kids) ? d.kids : [];
     d.kids = [ normKid(ks[0], 'Enfant 1'), normKid(ks[1], 'Enfant 2') ];
-    d.pin = d.pin || '1234';
+    delete d.pin;
     d.twoKids = !!d.twoKids;              // conservé pour régler l'affichage au premier lancement
     d.devices = (d.devices && typeof d.devices === 'object') ? d.devices : {};
     d.rev = d.rev || 1;
@@ -804,24 +795,8 @@
     return PALETTE[Object.keys(S.devices).length % PALETTE.length];
   }
   function moi(){ return S.devices[DEV] || { name:'Cet appareil', color:'#6b7280' }; }
-  function enregistreAppareil(){
-    if (!S.devices || typeof S.devices !== 'object') S.devices = {};
-    var d = S.devices[DEV];
-    if (d && d.ver === VERSION) return;
-    if (d){ d.ver = VERSION; }                    // l'appareil vient d'être mis à jour
-    else {
-      var n = Object.keys(S.devices).length + 1;
-      S.devices[DEV] = { name:'Appareil ' + n, color:coulLibre(), ver:VERSION };
-    }
-    S.rev = (S.rev||0)+1; S.updatedAt = Date.now(); S.by = DEV; save(); push();
-  }
-
-  function mutate(fn){
-    fn();
-    if (endpoint() && !lu) enAttente.push(fn);   // à rejouer sur l'état du serveur s'il est plus récent
-    S.rev = (S.rev || 0) + 1; S.updatedAt = Date.now(); S.by = DEV;
-    save(); push(); render();
-  }
+  function enregistreAppareil(){}
+  function mutate(fn){ return commitParent(fn); }
 
   // ---------- Mise à jour automatique (v3.7) ----------
   // L'app relit son propre fichier en contournant le cache et compare le numéro de
@@ -881,184 +856,375 @@
   $('net').addEventListener('click', explique);
   $('syn').addEventListener('click', explique);
 
-  // ---------- Synchro Firebase (REST + EventSource, sans SDK) ----------
-  var es = null, dirty = false, pushing = false, netState = 'off', vuLe = 0;
-  // Ce que le serveur contient, d'après le dernier état reçu ou envoyé avec succès.
-  // « Synchronisé » = rien en attente, et le serveur a exactement notre révision.
-  var srv = { rev:-1, by:'' }, ecartDepuis = 0;
-  // Règle d'or (v3.11) : on n'écrit JAMAIS sur le serveur avant de l'avoir lu depuis la
-  // dernière connexion. Sinon un appareil resté éteint plusieurs jours publiait son état
-  // périmé (et ses jours manqués) par-dessus le vrai, dès son rallumage.
-  var lu = false, connT = 0, enAttente = [];
-  function rolloverPermis(){       // hors ligne depuis 5 s : on fait quand même passer les jours
-    return !endpoint() || lu || Date.now() - connT > 5000;
+  // ---------- V3.12 : authentification et journal d'actions append-only ----------
+  // Aucun mot de passe ni compte utilisateur codé en dur. Une clé API Firebase
+  // Web identifie le projet ; les droits sont contrôlés par les règles Firebase.
+  var FIREBASE_URL = 'https://temps-d-ecran-f0e3e-default-rtdb.europe-west1.firebasedatabase.app';
+  var FIREBASE_API_KEY = 'AIzaSyAdsH3nTpMGlRerKkwkECMNVoEm2CXGcv4';
+  var SECURE_PATH = 'tempsEcranSecureV1', PROBE_PATH = 'tempsEcranParentAccess';
+  var AUTH_KEY = 'tempsEcran_auth_v1', CACHE_KEY = 'tempsEcran_secure_cache_v1', QUEUE_KEY = 'tempsEcran_secure_queue_v1';
+  function jsonLocal(key, fallback){ try { return JSON.parse(ls(key)) || fallback; } catch(e){ return fallback; } }
+  function clone(v){ return JSON.parse(JSON.stringify(v)); }
+  function cleanState(s){ if (s) delete s.pin; return s; }
+  var baseAuth = jsonLocal(AUTH_KEY, null), parentAuth = null, loginKind = 'device';
+  var secureDoc = jsonLocal(CACHE_KEY, null), queue = jsonLocal(QUEUE_KEY, []);
+  var stateEtag = null, syncBusy = false, parentBusy = false, authBusy = false, parentActivity = 0;
+  var netState = 'off', lastLive = 0, synEtat = '', bulleTmr = null;
+  var syncError = '', parentSessionGeneration = 0, stream = null, streamAuth = null, streamStarted = 0, streamConnectBusy = false, firstStream = false, pendingRefresh = false;
+  function setNet(s){ var old=netState; netState=s; if(s==='down'&&old!=='down') markOfflineHomework(); paintNet(); paintSyn(); }
+  function paintNet(){
+    $('net').className = 'net ' + netState;
+    $('net').title = ({off:'Connexion requise',wait:'Connexion…',live:'Synchro active',down:'Hors ligne / connexion impossible'})[netState];
   }
-  // Première lecture après (re)connexion : le serveur est la référence.
-  function premiereLecture(d){
-    lu = true;
-    var acts = enAttente; enAttente = [];
-    if (d === null){ dirty = true; flush(); return; }          // serveur vide : on l'initialise
-    noteServeur(d);
-    migrated = false;
-    var dn = normalize(d);
-    if (dn && plusRecent(dn, S)){
-      // Le serveur est plus récent : on le prend tel quel, même si on avait des changements
-      // locaux (ils viennent d'un état périmé), puis on rejoue les actions faites entre-temps.
-      S = dn; prev = [null,null]; pendKid = -1;
-      enregistreAppareil();
-      save(); dirty = false;
-      acts.forEach(function(fn){ mutate(fn); });
-      render(); refreshParent();
-      if (versionAnnoncee()) verifMaj(false, true);
-    } else {
-      dirty = true; flush();                                   // le nôtre est plus récent (actions hors ligne)
-    }
-  }
-  function noteServeur(d){ if (d){ srv.rev = d.rev || 0; srv.by = d.by || ''; } }
-
-  function endpoint(){
-    if (!sync.url || !sync.code) return null;
-    return sync.url.replace(/\/+$/,'') + '/' + encodeURIComponent(sync.code) + '.json';
-  }
-  function setNet(s){ if (netState !== s){ netState = s; paintNet(); } }
-  var synEtat = '';
   function paintSyn(){
-    var e;
-    if (!endpoint()) e = 'off';
-    else {
-      var pareil = !dirty && !pushing && srv.rev === (S.rev || 0) && srv.by === (S.by || '');
-      var vivant = netState === 'live' && Date.now() - vuLe < 70000;
-      if (pareil && vivant){ e = 'ok'; ecartDepuis = 0; }
-      else {
-        if (!ecartDepuis) ecartDepuis = Date.now();
-        // un envoi normal dure moins d'une seconde : au-delà de 10 s, c'est un vrai écart
-        e = (Date.now() - ecartDepuis < 10000 && netState !== 'down') ? 'envoi' : 'ecart';
-      }
-    }
-    if (e === synEtat) return;
-    synEtat = e;
-    $('syn').className = 'syn ' + e;
-    $('syn').title = TXT_SYN[e];
+    var state = !baseAuth && !parentAuth ? 'off' : netState === 'live' && !queue.length && !parentBusy ? 'ok' : netState === 'wait' || syncBusy ? 'envoi' : 'ecart';
+    if (state !== synEtat){ synEtat = state; $('syn').className = 'syn ' + state; }
+    $('syn').title = queue.length ? queue.length + ' action(s) en attente de synchro' : (syncError || (state === 'ok' ? 'Synchronisé' : 'Non synchronisé'));
   }
-  var TXT_SYN = {
-    off:   'Synchro désactivée : cet appareil fonctionne seul.',
-    ok:    'Synchronisé : cet appareil a exactement le même état que le serveur.',
-    envoi: 'Synchronisation en cours…',
-    ecart: 'Pas synchronisé : cet appareil n\'a pas le même état que le serveur. Il réessaie tout seul.'
-  };
-  var TXT_NET = { off:'Synchro désactivée.', wait:'Connexion au serveur…',
-                  live:'Connecté au serveur.', down:'Hors ligne : pas de connexion au serveur.' };
-  var bulleTmr = null;
   function bulle(txt){
     var b = $('bulle'); b.textContent = txt; b.classList.add('vis');
-    clearTimeout(bulleTmr); bulleTmr = setTimeout(function(){ b.classList.remove('vis'); }, 3500);
+    clearTimeout(bulleTmr); bulleTmr = setTimeout(function(){ b.classList.remove('vis'); }, 5000);
   }
-  function explique(){
-    bulle('Point plein — ' + TXT_NET[netState] + '\nAnneau — ' + TXT_SYN[synEtat || 'off']);
+  function explique(){ bulle($('net').title + '\n' + $('syn').title); }
+  function endpoint(){ return FIREBASE_URL + '/' + SECURE_PATH + '.json'; }
+  function isOnline(){ return netState === 'live' && navigator.onLine !== false && Date.now()-lastLive < 70000; }
+  function authForRead(){ return parentAuth || baseAuth; }
+  function authForParent(){ return parentAuth || (baseAuth && baseAuth.role === 'parent' ? baseAuth : null); }
+  function canParent(){ return !!authForParent() && isOnline(); }
+  function storeBaseAuth(){ lset(AUTH_KEY, JSON.stringify(baseAuth)); }
+  function writeQueue(){ lset(QUEUE_KEY, JSON.stringify(queue)); paintSyn(); }
+  function authError(msg, status){ var e = new Error(msg); e.status = status; return e; }
+  async function fetchTimed(url, opts){
+    var ctl = new AbortController(), timeout = setTimeout(function(){ ctl.abort(); }, 12000);
+    try { return await fetch(url, Object.assign({},opts || {},{signal:ctl.signal,cache:'no-store'})); }
+    finally { clearTimeout(timeout); }
   }
-  function paintNet(){
-    var n = $('net'); n.className = 'net ' + netState;
-    n.title = { off:'Synchro désactivée', wait:'Connexion…', live:'Synchro active', down:'Hors ligne' }[netState];
+  async function getToken(a){
+    if (!a || !a.refreshToken) throw authError('Connexion Firebase requise.',401);
+    if (a.idToken && a.expires > Date.now()+60000) return a.idToken;
+    if (a.refreshing) return a.refreshing;
+    a.refreshing = (async function(){
+      var r = await fetchTimed('https://securetoken.googleapis.com/v1/token?key='+encodeURIComponent(FIREBASE_API_KEY),{
+        method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'grant_type=refresh_token&refresh_token='+encodeURIComponent(a.refreshToken)
+      });
+      var d = await r.json();
+      if (!r.ok) throw authError('Session expirée : reconnecte cet appareil.',r.status);
+      a.idToken = d.id_token; a.refreshToken = d.refresh_token; a.expires = Date.now()+Number(d.expires_in)*1000;
+      if (a === baseAuth) { delete a.refreshing; storeBaseAuth(); }
+      return a.idToken;
+    })();
+    try { return await a.refreshing; } finally { delete a.refreshing; }
   }
-  function connect(){
-    if (es){ try{ es.close(); }catch(e){} es = null; }
-    var u = endpoint();
-    lu = false; connT = Date.now();
-    if (!u){ setNet('off'); return; }
-    setNet('wait');
-    try{
-      es = new EventSource(u);
-      vuLe = Date.now();
-      es.addEventListener('open', function(){ vuLe = Date.now(); setNet('live'); });
-      es.addEventListener('keep-alive', function(){ vuLe = Date.now(); setNet('live'); });
-      es.addEventListener('cancel', function(){ setNet('down'); });
-      es.addEventListener('auth_revoked', function(){ setNet('down'); });
-      es.onerror = function(){ setNet('down'); };
-      var onMsg = function(ev){
-        vuLe = Date.now(); setNet('live');
-        var m; try{ m = JSON.parse(ev.data); }catch(e){ return; }
-        if (m.path !== '/'){ pull(); return; }
-        if (!lu){ premiereLecture(m.data); return; }
-        if (m.data === null){ srv.rev = -1; dirty = true; flush(); return; }
-        noteServeur(m.data);
-        if (!dirty && !pushing) adopt(m.data);
-      };
-      es.addEventListener('put', onMsg);
-      es.addEventListener('patch', onMsg);
-    }catch(e){ setNet('down'); }
+  async function db(path,a,opts){
+    var token = await getToken(a);
+    var url = FIREBASE_URL + '/' + path + '.json?auth=' + encodeURIComponent(token);
+    var r = await fetchTimed(url,opts);
+    if (!r.ok) throw authError(r.status===412?'Un autre parent a modifié les réglages. Réessaie.':r.status===401||r.status===403?'Accès refusé par Firebase. Vérifie les règles et le compte.':'Erreur Firebase ('+r.status+').',r.status);
+    return { data:await r.json(), etag:r.headers.get('etag') };
   }
-  function pull(){
-    var u = endpoint(); if (!u) return;
-    fetch(u).then(function(r){ return r.json(); }).then(function(d){
-      if (!lu){ premiereLecture(d); return; }
-      noteServeur(d);
-      if (d && !dirty && !pushing) adopt(d);
-    }).catch(function(){ setNet('down'); });
+  async function signIn(email,password){
+    var r = await fetchTimed('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key='+encodeURIComponent(FIREBASE_API_KEY),{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:email,password:password,returnSecureToken:true})
+    });
+    var d = await r.json();
+    if (!r.ok) throw authError('Connexion refusée : vérifie ton e-mail et ton mot de passe.',r.status);
+    var a = {uid:d.localId,idToken:d.idToken,refreshToken:d.refreshToken,expires:Date.now()+Number(d.expiresIn)*1000,role:'child'};
+    try { await db(PROBE_PATH,a); a.role='parent'; }
+    catch(e){ if (e.status!==401 && e.status!==403) throw e; await db(SECURE_PATH,a); }
+    return a;
   }
-  function push(){ if (endpoint()){ dirty = true; flush(); } }
-  function flush(){
-    var u = endpoint();
-    if (!u || pushing || !dirty || !lu) return;
-    pushing = true;
-    var snap = JSON.stringify(S);
-    // sans délai maximal, une requête figée par la mise en veille d'iOS laissait
-    // « pushing » bloqué : l'appareil n'envoyait ni ne recevait plus rien
-    var ctl = window.AbortController ? new AbortController() : null;
-    var tmo = setTimeout(function(){ if (ctl) ctl.abort(); }, 12000);
-    fetch(u, { method:'PUT', body:snap, headers:{ 'Content-Type':'application/json' }, signal:ctl ? ctl.signal : undefined })
-      .then(function(r){ if (!r.ok) throw new Error(r.status); noteServeur(JSON.parse(snap));
-                         if (JSON.stringify(S) === snap) dirty = false; setNet('live'); })
-      .catch(function(){ setNet('down'); })
-      .then(function(){ clearTimeout(tmo); pushing = false; if (dirty) setTimeout(flush, 400); });
+  function showLogin(mode){
+    loginKind=mode;
+    $('authTitle').textContent=mode==='parent'?'Accès parent temporaire':'Connexion de cet appareil';
+    $('authNote').textContent=mode==='parent'?'La session parent est effacée à la fermeture des réglages.':'Connecte le compte enfant sur les appareils partagés.';
+    $('authEmail').value=''; $('authPassword').value='';
+    $('authRememberRow').style.display=mode==='parent'?'none':'';
+    $('authRemember').checked=false;
+    $('authErr').textContent=''; open('pinModal');
   }
-  // Qui de a ou b est le plus récent. La révision d'abord, puis l'horodatage,
-  // puis l'identifiant d'appareil pour départager sans ambiguïté.
-  function plusRecent(a, b){
-    // une réinitialisation plus récente l'emporte toujours (v3.5)
-    if ((a.resetAt||0) !== (b.resetAt||0)) return (a.resetAt||0) > (b.resetAt||0);
-    if ((a.rev||0) !== (b.rev||0)) return (a.rev||0) > (b.rev||0);
-    if ((a.updatedAt||0) !== (b.updatedAt||0)) return (a.updatedAt||0) > (b.updatedAt||0);
-    return String(a.by||'') > String(b.by||'');
+  function clearParent(){
+    parentSessionGeneration++;
+    parentAuth=null;
+    stopStream();
+    ['parentModal','editModal','resetModal'].forEach(function(id){ $(id).classList.remove('open'); });
+    $('authPassword').value='';
+    if(!baseAuth) setNet('off');
+    else if(!parentBusy)syncCycle();
   }
-
-  function adopt(d){
-    migrated = false;
-    d = normalize(d); if (!d) return;
-    if (d.by === DEV && d.rev === S.rev && !migrated) return;   // notre propre écho
-    if (!plusRecent(d, S)){
-      // L'état reçu est plus ancien que le nôtre. Il ne faut surtout pas se contenter
-      // de l'ignorer : sans cela les deux appareils restent connectés mais sourds
-      // l'un à l'autre. On republie le nôtre pour que le serveur rattrape.
-      if (plusRecent(S, d)){ dirty = true; flush(); }
-      return;
-    }
-    S = d; prev = [null,null];
-    enregistreAppareil();      // l'état reçu peut ne pas connaître encore cet appareil
-    pendKid = -1;              // sinon le formulaire des quotas garderait des valeurs
-                               // périmées et les réécrirait par-dessus celles reçues
-    save(); render(); refreshParent();
-    if (versionAnnoncee()) verifMaj(false, true);   // un autre appareil est déjà passé à une version plus récente
-    if (migrated){ mutate(function(){}); }      // republie l'état converti
-  }
-  function applySync(url, code){
-    sync = { url:(url||'').trim(), code:(code||'').trim() };
-    lset(SKEY, JSON.stringify(sync));
-    dirty = false;
-    pendKid = -1;              // les quotas vont arriver du serveur : on oublie la saisie locale
-    connect();
-    refreshParent();           // et on redessine tout de suite, sinon le formulaire reste figé
-  }
-  setInterval(flush, 5000);
-  // Chien de garde (v3.6) : Firebase envoie un signe de vie toutes les 30 s environ.
-  // Si plus rien n'arrive, le flux est mort sans le dire (veille d'iOS) : on rebranche.
+  function parentTouch(){ if ($('parentModal').classList.contains('open')) parentActivity=Date.now(); }
+  ['pointerdown','keydown','wheel'].forEach(function(t){ document.addEventListener(t,parentTouch,{capture:true,passive:true}); });
   setInterval(function(){
-    if (!endpoint() || document.visibilityState !== 'visible') return;
-    if (Date.now() - vuLe > 70000){ setNet('wait'); connect(); }
-  }, 10000);
-  function reveil(){ if (endpoint()){ connect(); flush(); } verifMaj(false); }
-  window.addEventListener('pageshow', function(e){ if (e.persisted) reveil(); });
-  window.addEventListener('online', function(){ connect(); flush(); });
-  window.addEventListener('offline', function(){ setNet(endpoint() ? 'down' : 'off'); });
+    if (parentAuth && Date.now()-parentActivity>120000) clearParent();
+  },1000);
+  window.addEventListener('pagehide',function(){ if(parentAuth) clearParent(); });
+  document.addEventListener('visibilitychange',function(){ if(document.visibilityState==='hidden' && parentAuth) clearParent(); });
+  $('authGo').addEventListener('click',async function(){
+    if(authBusy) return;
+    if(navigator.onLine===false){ $('authErr').textContent='Connexion Internet nécessaire.'; return; }
+    authBusy=true; $('authGo').disabled=true; $('authErr').textContent='Connexion…';
+    var password=$('authPassword').value, mode=loginKind, generation=parentSessionGeneration;
+    try{
+      var a=await signIn($('authEmail').value.trim(),password);
+      if(generation!==parentSessionGeneration || !$('pinModal').classList.contains('open')) return;
+      if(mode==='parent' && a.role!=='parent') throw new Error('Ce compte n’a pas les droits parentaux.');
+      if(a.role==='parent' && (mode==='parent' || !$('authRemember').checked)){
+        parentAuth=a; parentActivity=Date.now();
+      }else{
+        baseAuth=a; storeBaseAuth();
+      }
+      $('authPassword').value=''; close('pinModal');
+      await syncCycle();
+      if(a.role==='parent' && canParent()) openParent();
+      else if(a.role==='parent' && !canParent()){ showLogin(mode); $('authErr').textContent=syncError||'Synchronisation requise. Réessaie.'; }
+    }catch(e){ $('authErr').textContent=e.message || 'Connexion impossible.'; }
+    finally{ password=''; $('authPassword').value=''; authBusy=false; $('authGo').disabled=false; }
+  });
+  function secureParentGate(){
+    if(canParent()){ parentActivity=Date.now(); openParent(); return; }
+    showLogin(baseAuth?'parent':'device');
+  }
+  $('authLogout').addEventListener('click',function(){
+    if(parentBusy || syncBusy || queue.length){ bulle('Attends la fin de la synchronisation avant de changer de compte.'); return; }
+    if(!confirm('Déconnecter cet appareil ?')) return;
+    baseAuth=null; storeBaseAuth(); clearParent(); setNet('off'); showLogin('device');
+  });
+  function stripSecrets(s){ var t=clone(s); delete t.pin; return t; }
+  function eventId(){
+    return (window.crypto && crypto.randomUUID ? crypto.randomUUID() : DEV+'-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2));
+  }
+  function eventTime(e,run){
+    if(!run || !run.offline) return e.at;
+    return Math.max(run.start,Math.min(e.at,e.localAt || e.at));
+  }
+  function applyEvent(e,id,optimistic){
+    if(!e || !Number.isInteger(e.kid) || e.kid<0 || e.kid>1 || !Number.isFinite(e.at)) return;
+    if(S.applied[id]) return;
+    S.applied[id]=true;
+    rolloverAt(e.at);
+    var k=S.kids[e.kid], at=e.at, localAt=Math.max(at-864e5,Math.min(at,e.localAt || at)), startAt=e.offline?localAt:at;
+    var run, end, dur, gain, day;
+    if(e.kind==='screenStart'){
+      if(!k.running && !k.devRun) k.running={start:startAt,day:dayKey(new Date(startAt)),by:e.device,id:id,offline:!!e.offline};
+    }else if(e.kind==='screenStop'){
+      run=k.running;
+      if(run && (run.id||'legacy')===e.runId){
+        end=eventTime(e,run); dur=Math.max(0,end-run.start);
+        applySpend(k,dur);
+        k.sessions.push({start:run.start,end:end,day:run.day,type:'jeu',by:run.by||e.device,byEnd:e.device,offline:!!(e.offline||run.offline)});
+        k.running=null;
+      }
+    }else if(e.kind==='hwStart'){
+      if(!k.running && !k.devRun) k.devRun={start:startAt,by:e.device,id:id,offline:!!e.offline};
+    }else if(e.kind==='hwStop'){
+      run=k.devRun;
+      if(run && (run.id||'legacy')===e.runId){
+        end=e.offline?Math.max(run.start,Math.min(at,e.localAt||at)):eventTime(e,run); dur=Math.max(0,Math.min(864e5,end-run.start));
+        day=dayKey(new Date(end));
+        if(e.offline||run.offline||optimistic){
+          S.pendingHomework[id]={kid:e.kid,start:run.start,end:end,duration:dur,device:e.device,factor:k.factor};
+        }else{
+          gain=Math.round(dur*k.factor); gainJour(k,'devoirs',gain,day);
+          k.sessions.push({start:run.start,end:end,day:day,type:'devoirs',dur:dur,factor:k.factor,gain:gain,by:run.by||e.device,byEnd:e.device});
+        }
+        k.devRun=null;
+      }
+    }else if(e.kind==='hwOffline'){
+      if(k.devRun&&(k.devRun.id||'legacy')===e.runId)k.devRun.offline=true;
+    }else if(e.kind==='deviceSeen'){
+      var d=S.devices[e.device];
+      if(d)d.ver=VERSION;
+      else { var used=Object.keys(S.devices).map(function(id){return S.devices[id].color;}); var color=PALETTE.find(function(c){return used.indexOf(c)<0;})||PALETTE[used.length%PALETTE.length];S.devices[e.device]={name:'Appareil '+(used.length+1),color:color,ver:VERSION}; }
+    }else if(e.kind==='forgot'){
+      dur=Math.max(0,Math.min(e.duration||0,864e5)); end=localAt;
+      if(dur){ applySpend(k,dur); k.sessions.push({start:end-dur,end:end,day:dayKey(new Date(end-dur)),type:'jeu',oubli:true,offline:!!e.offline,by:e.device,byEnd:e.device}); }
+    }
+  }
+  function rebuild(){
+    if(!secureDoc || !secureDoc.state) return;
+    S=normalize(clone(secureDoc.state)); cleanState(S);
+    S.applied=S.applied||{}; S.pendingHomework=S.pendingHomework||{};
+    var events=secureDoc.events||{};
+    Object.keys(events).sort(function(a,b){ return events[a].at-events[b].at || a.localeCompare(b); }).forEach(function(id){ applyEvent(events[id],id,false); });
+    queue.forEach(function(q){ if(!events[q.id]) applyEvent(Object.assign({},q.event,{at:q.event.localAt}),q.id,true); });
+    rolloverAt(Date.now());
+    save(); prev=[null,null];
+  }
+  function appendEvent(e){
+    queue.push({id:eventId(),event:e});writeQueue();
+  }
+  function markOfflineHomework(){
+    if(!secureDoc||!secureDoc.state||!authForRead()||!S||!S.kids)return;
+    S.kids.forEach(function(k,i){
+      var run=k.devRun;if(!run||run.offline||run.by!==DEV)return;
+      var id=run.id||'legacy';
+      if(queue.some(function(q){return q.event.kind==='hwOffline'&&q.event.kid===i&&q.event.runId===id;}))return;
+      appendEvent({kind:'hwOffline',kid:i,device:DEV,localAt:Date.now(),offline:true,duration:0,runId:id});
+      run.offline=true;
+    });
+  }
+  function action(kind,i,extra){
+    if(!secureDoc || !secureDoc.state || !authForRead()){ bulle('Connecte d’abord cet appareil pour initialiser les données.'); return; }
+    if(parentBusy){ bulle('Réglages en cours d’enregistrement. Réessaie.'); return; }
+    var k=S.kids[i], e={kind:kind,kid:i,device:DEV,localAt:Date.now(),offline:!isOnline(),duration:0,runId:''};
+    Object.assign(e,extra||{});
+    if(kind==='screenStop') e.runId=(k.running&&k.running.id)||'legacy';
+    if(kind==='hwStop') e.runId=(k.devRun&&k.devRun.id)||'legacy';
+    appendEvent(e);
+    rebuild(); render(); drawLog(); syncCycle();
+  }
+  async function migrateLegacy(a){
+    if(a.role!=='parent') throw new Error('Le parent doit initialiser la nouvelle synchronisation en premier.');
+    if(!sync.code) throw new Error('Ouvre la nouvelle version sur un appareil déjà synchronisé pour reprendre les données.');
+    var legacy=await db(encodeURIComponent(sync.code),a);
+    if(!legacy.data||!legacy.data.kids) throw new Error('Anciennes données introuvables. Ne réinitialise rien.');
+    var initial=normalize(stripSecrets(legacy.data));
+    initial.applied={}; initial.pendingHomework={}; initial.schema=1;
+    ['running','devRun'].forEach(function(prop){ initial.kids.forEach(function(k){ if(k[prop]){ k[prop].id='legacy'; if(prop==='devRun') k[prop].offline=true; } }); });
+    initial.rev=(initial.rev||0)+1;
+    var empty=await db(SECURE_PATH+'/state',a,{headers:{'X-Firebase-ETag':'true'}});
+    if(!empty.data) await db(SECURE_PATH+'/state',a,{method:'PUT',headers:{'Content-Type':'application/json','If-Match':empty.etag},body:JSON.stringify(initial)});
+  }
+  async function readSecure(a){
+    var st=await db(SECURE_PATH+'/state',a,{headers:{'X-Firebase-ETag':'true'}});
+    if(!st.data){ await migrateLegacy(a); st=await db(SECURE_PATH+'/state',a,{headers:{'X-Firebase-ETag':'true'}}); }
+    if(!st.data || !st.etag) throw new Error('État sécurisé non disponible.');
+    var ev=await db(SECURE_PATH+'/events',a);
+    secureDoc={state:st.data,events:ev.data||{}};
+    stateEtag=st.etag; lset(CACHE_KEY,JSON.stringify(secureDoc));
+    queue=queue.filter(function(q){ return !secureDoc.events[q.id] && !(secureDoc.state.applied||{})[q.id]; }); writeQueue();
+    rebuild();
+    if((!S.devices[DEV]||S.devices[DEV].ver!==VERSION)&&!queue.some(function(q){return q.event.kind==='deviceSeen';})){
+      appendEvent({kind:'deviceSeen',kid:0,device:DEV,localAt:Date.now(),offline:false,duration:0,runId:''});
+    }
+  }
+  async function sendQueue(a){
+    while(queue.length){
+      var q=queue[0], e=Object.assign({},q.event,{at:{'.sv':'timestamp'}});
+      try{
+        await db(SECURE_PATH+'/events/'+q.id,a,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(e)});
+      }catch(err){
+        // Une réponse perdue peut signifier que l'action est déjà enregistrée.
+        try{
+          var existing=await db(SECURE_PATH+'/events/'+q.id,a);
+          if(!existing.data) throw err;
+        }catch(e2){ q.event.offline=true; writeQueue(); throw err; }
+      }
+      // Le serveur a accusé réception ; ne retire la file qu'après la lecture du journal.
+      await readSecure(a);
+      if(queue.some(function(item){return item.id===q.id;})) throw new Error('Action envoyée, confirmation en attente.');
+    }
+  }
+  async function syncCycle(){
+    var a=authForRead();
+    if(!a || syncBusy || parentBusy || navigator.onLine===false){ if(!a)setNet('off'); return; }
+    syncBusy=true; pendingRefresh=false; if(netState!=='live')setNet('wait');
+    try{
+      await readSecure(a);
+      if(queue.length) await sendQueue(a);
+      lastLive=Date.now(); syncError=''; setNet('live');
+      render(); refreshParent();
+      startStream(a);
+    }catch(e){
+      syncError=e.message||'Connexion impossible'; setNet('down');
+      if(queue.length){ queue.forEach(function(q){q.event.offline=true;});writeQueue();rebuild();render(); }
+      $('authErr').textContent=syncError;
+    }finally{ syncBusy=false; paintSyn(); if(pendingRefresh && !parentBusy) setTimeout(syncCycle,0); }
+  }
+  function parentStatus(txt){ $('adminState').textContent=txt; }
+  function commitParent(fn){
+    var a=authForParent();
+    if(!a || !canParent() || !secureDoc || !stateEtag || parentBusy || syncBusy || queue.length){
+      bulle('Attends une connexion et une synchronisation complètes pour modifier les réglages.'); return false;
+    }
+    var previous=clone(S);
+    try{ fn(); }catch(e){ S=previous;bulle("Modification impossible.");return false; }
+    S.rev=(S.rev||0)+1; S.updatedAt=Date.now(); S.by=DEV; S.schema=1;
+    var snapshot=stripSecrets(S), etag=stateEtag;
+    parentBusy=true; parentStatus('Enregistrement…'); render();
+    (async function(){
+      try{
+        await db(SECURE_PATH+'/state',a,{method:'PUT',headers:{'Content-Type':'application/json','If-Match':etag},body:JSON.stringify(snapshot)});
+        // Archive les événements déjà inclus dans le snapshot, sans enlever les identifiants
+        // vus : un appareil qui réessaie un ancien envoi ne le comptabilisera pas deux fois.
+        var archive={};Object.keys(secureDoc.events||{}).forEach(function(id){if(snapshot.applied&&snapshot.applied[id])archive[id]=null;});
+        if(Object.keys(archive).length)try{await db(SECURE_PATH+'/events',a,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(archive)});}catch(e){}
+        await readSecure(a); lastLive=Date.now(); setNet('live'); parentStatus('Réglages enregistrés.');
+      }catch(e){ secureDoc && rebuild(); parentStatus('Non enregistré : '+e.message); bulle('Réglages non enregistrés. Réessaie.'); }
+      finally{ parentBusy=false; render(); refreshParent(); syncCycle(); }
+    })();
+    return true;
+  }
+  function drawPending(){
+    var box=$('pendingHomework'); box.replaceChildren();
+    var pending=S.pendingHomework||{};
+    var ids=Object.keys(pending);
+    if(!ids.length){box.textContent='Aucun crédit en attente.';return;}
+    ids.forEach(function(id){
+      var p=pending[id], row=document.createElement('div'), label=document.createElement('div'), approve=document.createElement('button'),refuse=document.createElement('button');
+      row.className='stack';label.textContent=S.kids[p.kid].name+' · '+dm(p.start)+' '+hm(p.start)+' · '+court(p.duration)+' devoirs hors ligne';
+      approve.className='btn plus';approve.textContent='Valider';refuse.className='btn';refuse.textContent='Refuser';
+      approve.addEventListener('click',function(){resolveHomework(id,true);});refuse.addEventListener('click',function(){resolveHomework(id,false);});
+      row.append(label,approve,refuse);box.append(row);
+    });
+  }
+  function resolveHomework(id,accept){
+    commitParent(function(){
+      var p=S.pendingHomework && S.pendingHomework[id]; if(!p)return;
+      if(accept){
+        var k=S.kids[p.kid], gain=Math.round(p.duration*p.factor), day=dayKey(new Date(p.end));
+        gainJour(k,'devoirs',gain,day);
+        k.sessions.push({start:p.start,end:p.end,day:day,type:'devoirs',dur:p.duration,factor:p.factor,gain:gain,offline:true,by:p.device,byEnd:DEV});
+      }
+      delete S.pendingHomework[id];
+    });
+  }
+  function stopStream(){
+    if(stream){stream.close();stream=null;}
+    streamAuth=null;
+  }
+  async function startStream(a){
+    if(stream && streamAuth===a && Date.now()-streamStarted<45*60000)return;
+    if(streamConnectBusy)return;
+    streamConnectBusy=true;
+    try{
+      stopStream();
+      var token=await getToken(a);
+      if(a!==authForRead())return;
+      streamAuth=a;streamStarted=Date.now();firstStream=true;
+      var es=new EventSource(FIREBASE_URL+'/'+SECURE_PATH+'.json?auth='+encodeURIComponent(token));stream=es;
+      function alive(){if(stream===es){lastLive=Date.now();setNet('live');}}
+      function changed(e){
+        if(stream!==es)return;
+        alive();
+        // La première lecture SSE peut contenir une modification arrivée juste
+        // après notre GET. Compare son contenu avant d'éviter une lecture.
+        if(firstStream){
+          firstStream=false;
+          try{
+            var d=JSON.parse(e.data).data||{};
+            if(d.state&&secureDoc&&d.state.rev===secureDoc.state.rev&&JSON.stringify(d.events||{})===JSON.stringify(secureDoc.events||{}))return;
+          }catch(err){}
+        }
+        pendingRefresh=true;
+        if(!syncBusy&&!parentBusy)syncCycle();
+      }
+      es.addEventListener('open',alive);es.addEventListener('keep-alive',alive);
+      es.addEventListener('put',changed);es.addEventListener('patch',changed);
+      es.addEventListener('cancel',function(){if(stream===es){stopStream();setNet('down');}});
+      es.addEventListener('auth_revoked',function(){if(stream===es){stopStream();setNet('down');}});
+      es.onerror=function(){if(stream===es)setNet('down');};
+    }catch(e){setNet('down');}
+    finally{streamConnectBusy=false;}
+  }
+  function reveil(){syncCycle();verifMaj(false);}
+  window.addEventListener('online',syncCycle);
+  window.addEventListener('offline',function(){stopStream();setNet('down');});
+  setInterval(function(){
+    if(authForRead()&&(queue.length||!stream||Date.now()-lastLive>70000||Date.now()-streamStarted>45*60000)){
+      if(Date.now()-lastLive>70000||Date.now()-streamStarted>45*60000)stopStream();
+      syncCycle();
+    }
+  },8000);
 
   // ---------- Home Assistant ----------
   var haPrev = [null, null], haLast = '';
@@ -1101,7 +1267,7 @@
 
   // ---------- Calcul ----------
   function devGain(k, now){                      // devoirs accumulés en direct
-    return k.devRun ? Math.round((now - k.devRun.start) * (k.factor || 1)) : 0;
+    return k.devRun && !k.devRun.offline && isOnline() ? Math.max(0,Math.round((now - k.devRun.start) * k.factor)) : 0;
   }
   // Retire `ms` des réserves, dans l'ordre. Le dépassement creuse le cumulé.
   function applySpend(k, ms, j){
@@ -1139,38 +1305,30 @@
              scale: Math.max(posTot, pos, 1) };
   }
 
-  function rollover(){
-    if (!rolloverPermis()) return;
-    var today = dayKey(new Date()), now = Date.now(), changed = false, cut = now - KEEP;
+  function rollover(){ rolloverAt(Date.now()); }
+  function rolloverAt(now){
+    var today=dayKey(new Date(now)),cut=now-KEEP;
     S.kids.forEach(function(k){
-      if (k.lastDay >= today) return;
-      // on solde les chronos en cours avant de tourner la page
-      if (k.running){ applySpend(k, now - k.running.start, parseDay(k.lastDay).getDay());
-                      k.sessions.push({ start:k.running.start, end:now, day:k.running.day, type:'jeu',
-                            by:k.running.by || DEV, byEnd:DEV });
-                      k.running = { start:now, day:today }; }
-      if (k.devRun){ var dur = now - k.devRun.start, f = k.factor || 1, g = Math.round(dur * f);
-                     k.devoirs += g; k.tot.devoirs += g;
-                     k.sessions.push({ start:k.devRun.start, end:now, day:k.lastDay,
-                                       type:'devoirs', dur:dur, factor:f, gain:g,
-                                       by:k.devRun.by || DEV, byEnd:DEV });
-                     k.devRun = { start:now, by:DEV }; }
-      while (k.lastDay < today){
-        var d = parseDay(k.lastDay); d.setDate(d.getDate()+1);
-        k.carry += k.dayLeft + k.bonus + k.devoirs;   // bonus et devoirs basculent en cumulé
-        k.bonus = 0; k.devoirs = 0;
-        k.dayLeft = k.quotas[d.getDay()] * MIN;
-        k.lastDay = dayKey(d);
-        k.qj = k.qj || {}; k.qj[k.lastDay] = k.quotas[d.getDay()];
+      if(k.lastDay>=today)return;
+      while(k.lastDay<today){
+        var d=parseDay(k.lastDay);d.setDate(d.getDate()+1);
+        var next=dayKey(d),boundary=d.getTime();
+        if(k.running && k.running.start<boundary){
+          var run=k.running;
+          applySpend(k,boundary-run.start,parseDay(k.lastDay).getDay());
+          k.sessions.push({start:run.start,end:boundary,day:run.day,type:'jeu',by:run.by||DEV,byEnd:run.by||DEV,offline:!!run.offline});
+          k.running=Object.assign({},run,{start:boundary,day:next});
+        }
+        // Un chrono de devoirs n'accorde aucun crédit avant son arrêt explicite.
+        k.carry+=k.dayLeft+k.bonus+k.devoirs;k.bonus=0;k.devoirs=0;
+        k.dayLeft=k.quotas[d.getDay()]*MIN;k.lastDay=next;k.qj=k.qj||{};k.qj[next]=k.quotas[d.getDay()];
+        k.tot={dayLeft:k.dayLeft,carry:k.carry,bonus:0,devoirs:0};k.totFix=1;
       }
-      var cutJ = dayKey(new Date(cut));
-      Object.keys(k.qj).forEach(function(j){ if (j < cutJ) delete k.qj[j]; });
-      k.tot = { dayLeft:k.dayLeft, carry:k.carry, bonus:0, devoirs:0 }; k.totFix = 1;
-      k.sessions = k.sessions.filter(function(s){ return s.end > cut; });
-      k.adjustments = k.adjustments.filter(function(a){ return a.ts > cut; });
-      changed = true;
+      var cutJ=dayKey(new Date(cut));
+      Object.keys(k.qj||{}).forEach(function(j){if(j<cutJ)delete k.qj[j];});
+      k.sessions=k.sessions.filter(function(x){return x.end>cut;});
+      k.adjustments=k.adjustments.filter(function(a){return a.ts>cut;});
     });
-    if (changed){ S.rev = (S.rev||0)+1; S.updatedAt = Date.now(); S.by = DEV; save(); push(); }
   }
 
   // ---------- Lignes rayées (v3.2) ----------
@@ -1532,44 +1690,17 @@
 
   // ---------- Boutons principaux ----------
   [0,1].forEach(function(i){
-    $('go'+i).addEventListener('click', function(){
-      ensureAudio();
-      var now = Date.now();
-      if (S.kids[i].devRun) return;          // devoirs en cours : on ne démarre pas l'écran
-      son(S.kids[i].running ? 'stop' : 'start');
-      mutate(function(){
-        var k = S.kids[i];
-        if (k.running){
-          applySpend(k, now - k.running.start);
-          k.sessions.push({ start:k.running.start, end:now, day:k.running.day, type:'jeu',
-                            by:k.running.by || DEV, byEnd:DEV });
-          k.running = null;
-        } else {
-          k.running = { start:now, day:dayKey(new Date(now)), by:DEV };
-        }
-      });
-      prev[i] = null;
+    $('go'+i).addEventListener('click',function(){
+      ensureAudio(); var k=S.kids[i];
+      if(k.devRun)return;
+      son(k.running?'stop':'start');
+      action(k.running?'screenStop':'screenStart',i);
     });
-
-    $('dv'+i).addEventListener('click', function(){
-      ensureAudio();
-      var now = Date.now();
-      if (S.kids[i].running) return;         // écran en cours : on ne démarre pas les devoirs
-      son(S.kids[i].devRun ? 'devOff' : 'devOn');
-      mutate(function(){
-        var k = S.kids[i];
-        if (k.devRun){
-          var dur = now - k.devRun.start, f = k.factor || 1, g = Math.round(dur * f);
-          k.devoirs += g; k.tot.devoirs += g;
-          k.sessions.push({ start:k.devRun.start, end:now, day:dayKey(new Date(now)),
-                            type:'devoirs', dur:dur, factor:f, gain:g,
-                            by:k.devRun.by || DEV, byEnd:DEV });
-          k.devRun = null;
-        } else {
-          k.devRun = { start:now, by:DEV };
-        }
-      });
-      drawLog();
+    $('dv'+i).addEventListener('click',function(){
+      ensureAudio(); var k=S.kids[i];
+      if(k.running)return;
+      son(k.devRun?'devOff':'devOn');
+      action(k.devRun?'hwStop':'hwStart',i);
     });
   });
 
@@ -1601,37 +1732,18 @@
     }
     if (deb === null){ fin = Date.now(); deb = fin - min * MIN; }
     var i = oubKid, dur = min * MIN, d0 = deb, d1 = fin;
-    mutate(function(){
-      var k = S.kids[i];
-      applySpend(k, dur);                                // exactement comme une session jouée
-      k.sessions.push({ start:d0, end:d1, day:dayKey(new Date(d0)), type:'jeu',
-                        oubli:true, by:DEV, byEnd:DEV });
-    });
+    action('forgot', i, {duration:Math.min(dur,864e5),localAt:d1});
     close('oubliModal'); drawLog();
   });
 
   // ---------- Modales ----------
   function open(id){ $(id).classList.add('open'); }
-  function close(id){ $(id).classList.remove('open'); }
-  document.querySelectorAll('[data-close]').forEach(function(x){ x.addEventListener('click', function(){ close(x.getAttribute('data-close')); }); });
-
-  var entry = '';
-  ['1','2','3','4','5','6','7','8','9','','0','⌫'].forEach(function(key){
-    var bt = document.createElement('button'); bt.textContent = key;
-    if (!key){ bt.style.visibility='hidden'; }
-    bt.addEventListener('click', function(){
-      if (key==='⌫'){ entry = entry.slice(0,-1); }
-      else if (entry.length < 4){ entry += key; }
-      drawDots();
-      if (entry.length === 4){
-        if (entry === S.pin){ entry=''; drawDots(); close('pinModal'); openParent(); }
-        else { $('pinErr').textContent='Code incorrect'; setTimeout(function(){ entry=''; drawDots(); $('pinErr').textContent=''; }, 700); }
-      }
-    });
-    $('pad').appendChild(bt);
-  });
-  function drawDots(){ var d=$('dots').children; for(var i=0;i<4;i++) d[i].className = i<entry.length?'f':''; }
-  $('gear').addEventListener('click', function(){ entry=''; drawDots(); $('pinErr').textContent=''; open('pinModal'); });
+  function close(id){
+    $(id).classList.remove('open');
+    if(id==='parentModal'&&parentAuth) clearParent();
+  }
+  document.querySelectorAll('[data-close]').forEach(function(x){ x.addEventListener('click',function(){close(x.getAttribute('data-close'));}); });
+  $('gear').addEventListener('click',secureParentGate);
 
   // ---------- Bonus / malus ----------
   function addAdj(min, why){
@@ -1978,7 +2090,7 @@
       val:'−' + direct(now - k.running.start) });
     if (k.devRun) items.push({ ts:k.devRun.start, by:k.devRun.by, vid:'liveDevV',
       txt:'Bonus devoirs ' + hm(k.devRun.start) + ' → en cours',
-      val:'+' + direct(devGain(k, now)) });
+      val:k.devRun.offline?'À valider':'+' + direct(devGain(k, now)) });
     k.adjustments.forEach(function(a){ items.push({ ts:a.ts, txt:a.why, by:a.by, heure:true,
       cle:'a:'+a.ts, annule:!!a.annule,
       val:(a.min>0?'+':'−')+Math.abs(a.min)+' min' }); });
@@ -2160,29 +2272,17 @@
 
   function refreshParent(){
     if (!$('parentModal').classList.contains('open')) return;
-    drawKidsSec(); drawDevSec(); drawTabs(); drawQuotas(); drawLog();
+    drawKidsSec(); drawDevSec(); drawTabs(); drawQuotas(); drawLog(); drawPending();
   }
   function openParent(){
-    pendKid = -1; logKid = -1; resetAdjForm();
-    drawKidsSec(); drawDevSec(); drawTabs(); drawQuotas(); drawLog();
-    $('sUrl').value = sync.url; $('sCode').value = sync.code;
-    $('sNote').textContent = sync.url && sync.code ? 'Synchro configurée.' : 'Laisse vide pour rester en local uniquement.';
-    $('haUrl').value = ha.url; haPaint();
-    $('pinNote').textContent = ''; 
+    if(!canParent()){ showLogin(baseAuth?'parent':'device');return; }
+    parentActivity=Date.now();
+    pendKid=-1;logKid=-1;resetAdjForm();
+    drawKidsSec();drawDevSec();drawTabs();drawQuotas();drawLog();drawPending();
+    $('adminState').textContent='Connexion parent active.';
+    $('haUrl').value=ha.url;haPaint();
     open('parentModal');
   }
-
-  // ---------- Synchro : réglages ----------
-  $('sSave').addEventListener('click', function(){
-    var u = $('sUrl').value.trim();
-    if (u && !/^https?:\/\//i.test(u)){ $('sNote').textContent = 'L\'adresse doit commencer par https://'; return; }
-    applySync(u, $('sCode').value);
-    $('sNote').textContent = endpoint() ? 'Connexion en cours…' : 'Synchro désactivée.';
-  });
-  $('sOff').addEventListener('click', function(){
-    $('sUrl').value=''; $('sCode').value=''; applySync('','');
-    $('sNote').textContent = 'Synchro coupée. L\'app reste utilisable en local.';
-  });
 
   // ---------- Home Assistant : réglages ----------
   function haNote(){
@@ -2217,12 +2317,7 @@
     $('haNote').textContent = 'Message de test envoyé. Vérifie le déclencheur dans Home Assistant.';
   });
 
-  // ---------- Code parent, réinitialisation ----------
-  $('savePin').addEventListener('click', function(){
-    var v = $('newPin').value;
-    if (/^\d{4}$/.test(v)){ mutate(function(){ S.pin = v; }); $('newPin').value=''; $('pinNote').textContent='Code changé.'; }
-    else $('pinNote').textContent='4 chiffres requis.';
-  });
+
   // ---------- Réinitialisation (v3.5) ----------
   // L'état remis à zéro doit gagner sur TOUS les appareils : il porte une date de
   // réinitialisation (prioritaire dès la v3.5) et une révision très au-dessus de
@@ -2242,48 +2337,33 @@
     open('resetModal');
   });
   $('rNo').addEventListener('click', function(){ close('resetModal'); });
-  $('rYes').addEventListener('click', function(){
-    var tout = rType() === 'tout';
-    $('rYes').disabled = true; $('rYes').textContent = 'Réinitialisation…';
-    var u = endpoint(), fait = false;
-    function go(revServeur){
-      if (fait) return; fait = true;
-      wakeOff();
-      var base = S, today = new Date(), j = today.getDay();
-      var n = fresh();
-      n.devices = base.devices;
-      if (!tout){
-        n.pin = base.pin; n.twoKids = base.twoKids;
-        n.kids = base.kids.map(function(ok, i){
-          var k = freshKid(ok.name || ('Enfant ' + (i+1)));
-          k.quotas = ok.quotas.slice(); k.factor = ok.factor; k.bloque = ok.bloque.slice();
-          k.dayLeft = k.quotas[j] * MIN; k.tot.dayLeft = k.dayLeft;
+  $('rYes').addEventListener('click',function(){
+    var tout=rType()==='tout';
+    var ok=commitParent(function(){
+      var base=S, n=fresh(), today=new Date(), j=today.getDay();
+      n.devices=base.devices;n.applied=base.applied||{};n.pendingHomework={};n.rev=base.rev||1;
+      if(!tout){
+        n.twoKids=base.twoKids;
+        n.kids=base.kids.map(function(old,i){
+          var k=freshKid(old.name||('Enfant '+(i+1)));
+          k.quotas=old.quotas.slice();k.factor=old.factor;k.bloque=old.bloque.slice();
+          k.dayLeft=k.quotas[j]*MIN;k.tot.dayLeft=k.dayLeft;
           return k;
         });
       }
-      n.kids.forEach(function(k){ k.qj = {}; k.qj[dayKey(today)] = k.quotas[j]; });
-      n.rev = Math.max(base.rev || 1, revServeur || 0) + 1000;
-      n.resetAt = Date.now(); n.updatedAt = n.resetAt; n.by = DEV;
-      S = n; prev = [null,null]; pendKid = -1; logKid = -1; calSel = null;
-      save(); dirty = true; flush();
-      close('resetModal'); close('parentModal'); render();
-    }
-    if (!u){ go(0); return; }
-    // on lit d'abord la révision du serveur pour passer au-dessus
-    fetch(u).then(function(r){ return r.json(); })
-      .then(function(d){ go(d && d.rev); }).catch(function(){ go(0); });
-    setTimeout(function(){ go(0); }, 4000);            // serveur injoignable : on n'attend pas
+      n.resetAt=Date.now();S=n;prev=[null,null];pendKid=-1;logKid=-1;calSel=null;
+    });
+    if(ok)close('resetModal');
   });
 
   // ---------- Démarrage ----------
-  $('ver').textContent = 'v' + VERSION;
+  $('ver').textContent = 'V' + VERSION;
   paintNet();
-  enregistreAppareil();
-  connect();
-  if (migrated){ S.rev = (S.rev||0)+1; S.updatedAt = Date.now(); S.by = DEV; save(); push(); }
+  if(secureDoc&&secureDoc.state) rebuild();
   render();
-  setInterval(render, 250);
-  setTimeout(function(){ verifMaj(false); }, 2500);   // laisse la synchro démarrer d'abord
+  if(baseAuth) syncCycle(); else showLogin('device');
+  setInterval(render,250);
+  setTimeout(function(){ verifMaj(false); },2500);   // laisse la synchro démarrer d'abord
 })();
 </script>
 </body>
