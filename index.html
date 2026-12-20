@@ -458,6 +458,20 @@
     </div>
   </div>
 </div>
+<!-- Code local de l'appareil parent -->
+<div class="modal" id="localPinModal">
+  <div class="card" style="max-width:340px">
+    <h2><span id="localPinTitle">Code parent</span> <button class="x" data-close="localPinModal">×</button></h2>
+    <div class="stack">
+      <div class="note" id="localPinNote"></div>
+      <input id="localPinInput" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="4 chiffres" autocomplete="off" aria-label="Code parent à quatre chiffres">
+      <input id="localPinConfirm" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="Confirmer le code" autocomplete="off" aria-label="Confirmer le code parent">
+      <button class="btn plus" id="localPinGo">Valider</button>
+      <button class="btn" id="localPinForgot">Code oublié ?</button>
+      <div class="err" id="localPinErr" aria-live="polite"></div>
+    </div>
+  </div>
+</div>
 <!-- Temps oublié -->
 <div class="modal" id="oubliModal">
   <div class="card" style="max-width:380px">
@@ -582,6 +596,7 @@
     <div class="sec2">
       <h3>Synchronisation sécurisée</h3>
       <div class="note" id="adminState" aria-live="polite">Les réglages nécessitent une connexion Internet.</div>
+      <button class="btn" id="localPinChange">Modifier le code de cet appareil</button>
       <button class="btn" id="authLogout">Déconnecter cet appareil</button>
       <h3>Devoirs hors ligne à valider</h3>
       <div class="stack" id="pendingHomework"></div>
@@ -613,7 +628,7 @@
 
 <script>
 (function(){
-  var VERSION = '3.12';
+  var VERSION = '3.13';
   var KEY  = 'tempsEcran_state';
   var SKEY = 'tempsEcran_sync';
   var DKEY = 'tempsEcran_device';
@@ -867,6 +882,8 @@
   function clone(v){ return JSON.parse(JSON.stringify(v)); }
   function cleanState(s){ if (s) delete s.pin; return s; }
   var baseAuth = jsonLocal(AUTH_KEY, null), parentAuth = null, loginKind = 'device';
+  var parentUnlocked=false, localPinMode='unlock', pinSetupAllowed=false, localPinBusy=false;
+  var LOCAL_PIN_KEY='tempsEcran_local_pin_v1';
   var secureDoc = jsonLocal(CACHE_KEY, null), queue = jsonLocal(QUEUE_KEY, []);
   var stateEtag = null, syncBusy = false, parentBusy = false, authBusy = false, parentActivity = 0;
   var netState = 'off', lastLive = 0, synEtat = '', bulleTmr = null;
@@ -889,7 +906,7 @@
   function endpoint(){ return FIREBASE_URL + '/' + SECURE_PATH + '.json'; }
   function isOnline(){ return netState === 'live' && navigator.onLine !== false && Date.now()-lastLive < 70000; }
   function authForRead(){ return parentAuth || baseAuth; }
-  function authForParent(){ return parentAuth || (baseAuth && baseAuth.role === 'parent' ? baseAuth : null); }
+  function authForParent(){ return parentAuth || (parentUnlocked && baseAuth && baseAuth.role === 'parent' ? baseAuth : null); }
   function canParent(){ return !!authForParent() && isOnline(); }
   function storeBaseAuth(){ lset(AUTH_KEY, JSON.stringify(baseAuth)); }
   function writeQueue(){ lset(QUEUE_KEY, JSON.stringify(queue)); paintSyn(); }
@@ -928,59 +945,142 @@
     });
     var d = await r.json();
     if (!r.ok) throw authError('Connexion refusée : vérifie ton e-mail et ton mot de passe.',r.status);
-    var a = {uid:d.localId,idToken:d.idToken,refreshToken:d.refreshToken,expires:Date.now()+Number(d.expiresIn)*1000,role:'child'};
+    var a = {uid:d.localId,email:d.email||email,idToken:d.idToken,refreshToken:d.refreshToken,expires:Date.now()+Number(d.expiresIn)*1000,role:'child'};
     try { await db(PROBE_PATH,a); a.role='parent'; }
     catch(e){ if (e.status!==401 && e.status!==403) throw e; await db(SECURE_PATH,a); }
     return a;
   }
+  // Verrou d'interface local, indépendant des autorisations Firebase.
+  // Le code n'est jamais synchronisé ; le stockage ne contient qu'un dérivé salé.
+  function pinRecord(){
+    var r=jsonLocal(LOCAL_PIN_KEY,null);
+    return r&&baseAuth&&r.uid===baseAuth.uid&&typeof r.salt==='string'&&typeof r.hash==='string'?r:null;
+  }
+  function toHex(bytes){return Array.from(bytes,function(b){return b.toString(16).padStart(2,'0');}).join('');}
+  function fromHex(hex){return new Uint8Array((hex.match(/.{2}/g)||[]).map(function(x){return parseInt(x,16);}));}
+  async function pinHash(pin,salt){
+    if(!window.crypto||!crypto.subtle)throw new Error('Verrou indisponible : ouvre l’application en HTTPS.');
+    var material=await crypto.subtle.importKey('raw',new TextEncoder().encode(pin),'PBKDF2',false,['deriveBits']);
+    var bits=await crypto.subtle.deriveBits({name:'PBKDF2',salt:fromHex(salt),iterations:200000,hash:'SHA-256'},material,256);
+    return toHex(new Uint8Array(bits));
+  }
+  function showLocalPin(mode){
+    localPinMode=mode;
+    var setup=mode==='setup';
+    $('localPinTitle').textContent=setup?'Créer ton code parent':'Code parent';
+    $('localPinNote').textContent=setup?'Choisis un nouveau code à quatre chiffres, propre à cet appareil.':'Saisis ton code à quatre chiffres.';
+    $('localPinConfirm').style.display=setup?'':'none';
+    $('localPinForgot').style.display=setup?'none':'';
+    $('localPinInput').value='';$('localPinConfirm').value='';$('localPinErr').textContent='';
+    open('localPinModal');$('localPinInput').focus();
+  }
+  async function submitLocalPin(){
+    if(localPinBusy||!baseAuth||baseAuth.role!=='parent')return;
+    if(!$('localPinModal').classList.contains('open'))return;
+    var code=$('localPinInput').value,mode=localPinMode,uid=baseAuth.uid,generation=parentSessionGeneration;
+    if(!/^\d{4}$/.test(code)){$('localPinErr').textContent='Saisis exactement quatre chiffres.';return;}
+    if(mode==='setup'&&(!pinSetupAllowed||code!==$('localPinConfirm').value)){$('localPinErr').textContent=pinSetupAllowed?'Les deux codes doivent être identiques.':'Identifie-toi de nouveau pour créer le code.';return;}
+    localPinBusy=true;$('localPinGo').disabled=true;
+    try{
+      var record=pinRecord();
+      if(mode==='setup'){
+        var salt=toHex(crypto.getRandomValues(new Uint8Array(16)));
+        var digest=await pinHash(code,salt);
+        if(generation!==parentSessionGeneration||!$('localPinModal').classList.contains('open')||!pinSetupAllowed||!baseAuth||baseAuth.uid!==uid)return;
+        localStorage.setItem(LOCAL_PIN_KEY,JSON.stringify({uid:uid,salt:salt,hash:digest,attempts:0,blockedUntil:0}));
+        if(!pinRecord())throw new Error('Impossible de conserver le code sur cet appareil.');
+      }else{
+        if(!record){close('localPinModal');showLogin('pinReset');return;}
+        if(record.blockedUntil>Date.now())throw new Error('Trop d’essais. Réessaie dans '+Math.ceil((record.blockedUntil-Date.now())/1000)+' s.');
+        var digest=await pinHash(code,record.salt);
+        if(generation!==parentSessionGeneration||!$('localPinModal').classList.contains('open')||!baseAuth||baseAuth.uid!==uid)return;
+        if(digest!==record.hash){
+          record.attempts=(record.attempts||0)+1;
+          if(record.attempts>=5){record.blockedUntil=Date.now()+60000;record.attempts=0;}
+          localStorage.setItem(LOCAL_PIN_KEY,JSON.stringify(record));
+          throw new Error(record.blockedUntil>Date.now()?'Trop d’essais. Attends 1 minute.':'Code incorrect.');
+        }
+        record.attempts=0;record.blockedUntil=0;localStorage.setItem(LOCAL_PIN_KEY,JSON.stringify(record));
+      }
+      close('localPinModal');parentUnlocked=true;parentActivity=Date.now();
+      if(canParent())openParent();
+      else{parentUnlocked=false;bulle('Connexion Internet nécessaire pour ouvrir les réglages.');syncCycle();}
+    }catch(e){$('localPinErr').textContent=e.message||'Code non vérifié.';}
+    finally{code='';$('localPinInput').value='';$('localPinConfirm').value='';localPinBusy=false;$('localPinGo').disabled=false;}
+  }
+  $('localPinGo').addEventListener('click',submitLocalPin);
+  $('localPinInput').addEventListener('input',function(){
+    this.value=this.value.replace(/\D/g,'').slice(0,4);
+    if(localPinMode==='unlock'&&this.value.length===4)submitLocalPin();
+  });
+  $('localPinConfirm').addEventListener('input',function(){this.value=this.value.replace(/\D/g,'').slice(0,4);});
+  $('localPinForgot').addEventListener('click',function(){close('localPinModal');showLogin('pinReset');});
+  $('localPinChange').addEventListener('click',function(){clearParent();showLogin('pinReset');});
   function showLogin(mode){
     loginKind=mode;
-    $('authTitle').textContent=mode==='parent'?'Accès parent temporaire':'Connexion de cet appareil';
-    $('authNote').textContent=mode==='parent'?'La session parent est effacée à la fermeture des réglages.':'Connecte le compte enfant sur les appareils partagés.';
-    $('authEmail').value=''; $('authPassword').value='';
-    $('authRememberRow').style.display=mode==='parent'?'none':'';
+    var reset=mode==='pinReset',temporary=mode==='parent';
+    $('authTitle').textContent=reset?'Vérification du compte parent':temporary?'Accès parent temporaire':'Connexion de cet appareil';
+    $('authNote').textContent=reset?'Une seule vérification de ton mot de passe Firebase est nécessaire pour définir ou réinitialiser le code local.':temporary?'La session parent est effacée à la fermeture des réglages.':'Connecte le compte enfant sur les appareils partagés.';
+    $('authEmail').value=reset&&baseAuth&&baseAuth.email?baseAuth.email:'';$('authPassword').value='';
+    $('authRememberRow').style.display=mode==='device'?'':'none';
     $('authRemember').checked=false;
-    $('authErr').textContent=''; open('pinModal');
+    $('authErr').textContent='';open('pinModal');
   }
   function clearParent(){
     parentSessionGeneration++;
-    parentAuth=null;
-    stopStream();
-    ['parentModal','editModal','resetModal'].forEach(function(id){ $(id).classList.remove('open'); });
-    $('authPassword').value='';
-    if(!baseAuth) setNet('off');
-    else if(!parentBusy)syncCycle();
+    var hadTemp=!!parentAuth;
+    parentAuth=null;parentUnlocked=false;pinSetupAllowed=false;
+    if(hadTemp)stopStream();
+    ['parentModal','editModal','resetModal','localPinModal'].forEach(function(id){$(id).classList.remove('open');});
+    $('authPassword').value='';$('localPinInput').value='';$('localPinConfirm').value='';
+    if(!baseAuth)setNet('off');
+    else if(hadTemp&&!parentBusy)syncCycle();
   }
-  function parentTouch(){ if ($('parentModal').classList.contains('open')) parentActivity=Date.now(); }
-  ['pointerdown','keydown','wheel'].forEach(function(t){ document.addEventListener(t,parentTouch,{capture:true,passive:true}); });
+  function parentTouch(){if($('parentModal').classList.contains('open'))parentActivity=Date.now();}
+  ['pointerdown','keydown','wheel'].forEach(function(t){document.addEventListener(t,parentTouch,{capture:true,passive:true});});
   setInterval(function(){
-    if (parentAuth && Date.now()-parentActivity>120000) clearParent();
+    if((parentAuth||parentUnlocked)&&Date.now()-parentActivity>120000)clearParent();
   },1000);
-  window.addEventListener('pagehide',function(){ if(parentAuth) clearParent(); });
-  document.addEventListener('visibilitychange',function(){ if(document.visibilityState==='hidden' && parentAuth) clearParent(); });
+  function lockOnLeave(){
+    if(parentAuth||parentUnlocked||$('localPinModal').classList.contains('open')||loginKind==='pinReset'&&$('pinModal').classList.contains('open')){
+      clearParent();$('pinModal').classList.remove('open');
+    }
+  }
+  window.addEventListener('pagehide',lockOnLeave);
+  document.addEventListener('visibilitychange',function(){if(document.visibilityState==='hidden')lockOnLeave();});
   $('authGo').addEventListener('click',async function(){
-    if(authBusy) return;
-    if(navigator.onLine===false){ $('authErr').textContent='Connexion Internet nécessaire.'; return; }
-    authBusy=true; $('authGo').disabled=true; $('authErr').textContent='Connexion…';
-    var password=$('authPassword').value, mode=loginKind, generation=parentSessionGeneration;
+    if(authBusy)return;
+    if(navigator.onLine===false){$('authErr').textContent='Connexion Internet nécessaire.';return;}
+    authBusy=true;$('authGo').disabled=true;$('authErr').textContent='Connexion…';
+    var password=$('authPassword').value,mode=loginKind,generation=parentSessionGeneration;
     try{
       var a=await signIn($('authEmail').value.trim(),password);
-      if(generation!==parentSessionGeneration || !$('pinModal').classList.contains('open')) return;
-      if(mode==='parent' && a.role!=='parent') throw new Error('Ce compte n’a pas les droits parentaux.');
-      if(a.role==='parent' && (mode==='parent' || !$('authRemember').checked)){
-        parentAuth=a; parentActivity=Date.now();
-      }else{
-        baseAuth=a; storeBaseAuth();
+      if(generation!==parentSessionGeneration||!$('pinModal').classList.contains('open'))return;
+      if((mode==='parent'||mode==='pinReset')&&a.role!=='parent')throw new Error('Ce compte n’a pas les droits parentaux.');
+      if(mode==='pinReset'){
+        if(!baseAuth||baseAuth.uid!==a.uid)throw new Error('Utilise le compte parent mémorisé sur cet appareil.');
+        baseAuth=a;storeBaseAuth();close('pinModal');pinSetupAllowed=true;showLocalPin('setup');return;
       }
-      $('authPassword').value=''; close('pinModal');
+      var remembered=a.role==='parent'&&mode==='device'&&$('authRemember').checked;
+      if(a.role==='parent'&&!remembered){parentAuth=a;parentActivity=Date.now();}
+      else{baseAuth=a;storeBaseAuth();}
+      $('authPassword').value='';close('pinModal');
       await syncCycle();
-      if(a.role==='parent' && canParent()) openParent();
-      else if(a.role==='parent' && !canParent()){ showLogin(mode); $('authErr').textContent=syncError||'Synchronisation requise. Réessaie.'; }
-    }catch(e){ $('authErr').textContent=e.message || 'Connexion impossible.'; }
-    finally{ password=''; $('authPassword').value=''; authBusy=false; $('authGo').disabled=false; }
+      if(remembered){
+        if(!pinRecord()){pinSetupAllowed=true;showLocalPin('setup');}
+        else showLocalPin('unlock');
+      }else if(a.role==='parent'&&canParent())openParent();
+      else if(a.role==='parent'&&!canParent()){showLogin(mode);$('authErr').textContent=syncError||'Synchronisation requise. Réessaie.';}
+    }catch(e){$('authErr').textContent=e.message||'Connexion impossible.';}
+    finally{password='';$('authPassword').value='';authBusy=false;$('authGo').disabled=false;}
   });
   function secureParentGate(){
-    if(canParent()){ parentActivity=Date.now(); openParent(); return; }
+    if(baseAuth&&baseAuth.role==='parent'){
+      parentUnlocked=false;
+      if(!pinRecord())showLogin('pinReset');else showLocalPin('unlock');
+      return;
+    }
+    if(canParent()){parentActivity=Date.now();openParent();return;}
     showLogin(baseAuth?'parent':'device');
   }
   $('authLogout').addEventListener('click',function(){
@@ -1742,7 +1842,8 @@
   function open(id){ $(id).classList.add('open'); }
   function close(id){
     $(id).classList.remove('open');
-    if(id==='parentModal'&&parentAuth) clearParent();
+    if(id==='parentModal')clearParent();
+    if(id==='localPinModal'){pinSetupAllowed=false;$('localPinInput').value='';$('localPinConfirm').value='';}
   }
   document.querySelectorAll('[data-close]').forEach(function(x){ x.addEventListener('click',function(){close(x.getAttribute('data-close'));}); });
   $('gear').addEventListener('click',secureParentGate);
@@ -2277,11 +2378,12 @@
     drawKidsSec(); drawDevSec(); drawTabs(); drawQuotas(); drawLog(); drawPending();
   }
   function openParent(){
-    if(!canParent()){ showLogin(baseAuth?'parent':'device');return; }
+    if(!canParent()){secureParentGate();return;}
     parentActivity=Date.now();
     pendKid=-1;logKid=-1;resetAdjForm();
     drawKidsSec();drawDevSec();drawTabs();drawQuotas();drawLog();drawPending();
     $('adminState').textContent='Connexion parent active.';
+    $('localPinChange').style.display=baseAuth&&baseAuth.role==='parent'?'':'none';
     $('haUrl').value=ha.url;haPaint();
     open('parentModal');
   }

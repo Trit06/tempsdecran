@@ -8,18 +8,19 @@ class El{
 const dom=Object.fromEntries([...ids].map(id=>[id,new El(id)]));
 const local=new Map(),storage={getItem:k=>local.get(k)||null,setItem:(k,v)=>local.set(k,v)};
 const document={getElementById:id=>dom[id]||null,body:new El('body'),documentElement:new El(),createElement:()=>new El(),addEventListener(){},querySelectorAll(){return []},querySelector(){return new El()},visibilityState:'visible'};
-const context={console,document,localStorage:storage,window:null,navigator:{onLine:true},location:{protocol:'http:',href:'http://test.local'},getComputedStyle:()=>({fontSize:'40px',paddingLeft:'0',paddingRight:'0'}),setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){},Date,Math,JSON,Number,Array,Object,String,Promise,AbortController,confirm:()=>true,addEventListener(){},crypto:require('node:crypto').webcrypto,fetch:async()=>{throw new Error('test network not configured')},EventSource:class{addEventListener(){}close(){}}};
+const context={console,document,localStorage:storage,window:null,navigator:{onLine:true},location:{protocol:'http:',href:'http://test.local'},getComputedStyle:()=>({fontSize:'40px',paddingLeft:'0',paddingRight:'0'}),setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){},Date,Math,JSON,Number,Array,Object,String,Promise,AbortController,TextEncoder,Uint8Array,confirm:()=>true,addEventListener(){},crypto:require('node:crypto').webcrypto,fetch:async()=>{throw new Error('test network not configured')},EventSource:class{addEventListener(){}close(){}}};
 context.window=context;vm.createContext(context);
 let code=html.split('<script>').pop().split('</script>')[0];
 code=code.replace(/\}\)\(\);\s*$/,`globalThis.test={
- fresh,normalize,applyEvent,rebuild,rolloverAt,commitParent,resolveHomework,action,canParent,cleanState,signIn,syncCycle,readSecure,showLogin,clearParent,
+ fresh,normalize,applyEvent,rebuild,rolloverAt,commitParent,resolveHomework,action,canParent,cleanState,signIn,syncCycle,readSecure,showLogin,clearParent,secureParentGate,submitLocalPin,showLocalPin,lockOnLeave,
+ allowSetup(){pinSetupAllowed=true;},getUnlocked(){return parentUnlocked;},
  setState(v){S=v;S.applied=S.applied||{};S.pendingHomework=S.pendingHomework||{};},
  getState(){return S;},setDoc(v){secureDoc=v;stateEtag='etag';},
  setAuth(v){baseAuth=v;},setParent(v){parentAuth=v;},setLegacy(v){sync.code=v;},setSecureDoc(v){secureDoc=v;},setStateEtag(v){stateEtag=v;},getAuth(){return {baseAuth,parentAuth};},setNetLive(){lastLive=Date.now();netState='live';},
  getQueue(){return queue;},setQueue(v){queue=v;},getNet(){return netState;}
  };})();`);
 vm.runInContext(code,context,{filename:'index-inline.js'});
-const t=context.test;assert.ok(t);assert.equal(dom.ver.textContent,'V3.12');
+const t=context.test;assert.ok(t);assert.equal(dom.ver.textContent,'V3.13');
 const now=Date.now(),a=t.fresh();a.kids[0].dayLeft=30*60000;a.kids[0].tot.dayLeft=30*60000;a.kids[0].factor=1;
 function e(kind,at,options={}){return {kind,kid:0,at,localAt:at,device:'test',runId:'',duration:0,offline:false,...options}}
 t.setState(structuredClone(a));t.applyEvent(e('screenStart',now),'start');t.applyEvent(e('screenStop',now+60000,{runId:'start'}),'stop');assert.equal(t.getState().kids[0].dayLeft,29*60000);
@@ -80,4 +81,24 @@ console.log('PASS: startup, migration sans PIN, chronos, idempotence, droits par
  assert.ok(!dbState.pendingHomework['offline-stop']);assert.ok(dbState.applied['offline-stop']);
  t.clearParent();assert.equal(t.getAuth().parentAuth,null);assert.equal(t.getAuth().baseAuth.role,'child');
  console.log('PASS: mocked Firebase login, legacy migration, offline upload/approval, snapshot, temporary parent logout.');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+
+;(async()=>{
+ // Wait for the mocked Firebase tests to finish before sharing the same VM.
+ for(let i=0;i<100;i++)await new Promise(r=>setImmediate(r));
+ const parent={uid:'parent-pin',role:'parent',idToken:'parent-token',refreshToken:'parent-refresh',expires:Date.now()+3600000};
+ t.setParent(null);t.setAuth(parent);t.setNetLive();
+ assert.equal(t.canParent(),false,'remembered parent locked on startup');
+ t.secureParentGate();assert.equal(dom.authTitle.textContent,'Vérification du compte parent');
+ t.allowSetup();t.showLocalPin('setup');dom.localPinInput.value='7391';dom.localPinConfirm.value='7391';await t.submitLocalPin();
+ assert.equal(t.getUnlocked(),true);assert.equal(t.canParent(),true);
+ const stored=local.get('tempsEcran_local_pin_v1');assert.ok(stored);assert.ok(!stored.includes('7391'),'no plaintext PIN');
+ t.clearParent();assert.equal(t.canParent(),false);t.secureParentGate();
+ assert.ok(dom.localPinModal.classList.contains('open'));assert.equal(dom.localPinTitle.textContent,'Code parent');
+ dom.localPinInput.value='1111';await t.submitLocalPin();assert.equal(t.canParent(),false);
+ dom.localPinInput.value='7391';await t.submitLocalPin();assert.equal(t.canParent(),true);
+ t.lockOnLeave();assert.equal(t.canParent(),false,'background relocks');
+ t.secureParentGate();for(let i=0;i<5;i++){dom.localPinInput.value='0000';await t.submitLocalPin();}
+ dom.localPinInput.value='7391';await t.submitLocalPin();assert.equal(t.canParent(),false,'throttle blocks further attempts');
+ console.log('PASS: setup, hashed local PIN, wrong/right PIN, lock on close and background, throttling.');
 })().catch(e=>{console.error(e);process.exitCode=1;});
