@@ -1082,12 +1082,12 @@
     ['running','devRun'].forEach(function(prop){ initial.kids.forEach(function(k){ if(k[prop]){ k[prop].id='legacy'; if(prop==='devRun') k[prop].offline=true; } }); });
     initial.rev=(initial.rev||0)+1;
     var empty=await db(SECURE_PATH+'/state',a,{headers:{'X-Firebase-ETag':'true'}});
-    if(!empty.data) await db(SECURE_PATH+'/state',a,{method:'PUT',headers:{'Content-Type':'application/json','If-Match':empty.etag},body:JSON.stringify(initial)});
+    if(!empty.data){var headers={'Content-Type':'application/json'};if(empty.etag)headers['If-Match']=empty.etag;await db(SECURE_PATH+'/state',a,{method:'PUT',headers:headers,body:JSON.stringify(initial)});}
   }
   async function readSecure(a){
     var st=await db(SECURE_PATH+'/state',a,{headers:{'X-Firebase-ETag':'true'}});
     if(!st.data){ await migrateLegacy(a); st=await db(SECURE_PATH+'/state',a,{headers:{'X-Firebase-ETag':'true'}}); }
-    if(!st.data || !st.etag) throw new Error('État sécurisé non disponible.');
+    if(!st.data) throw new Error('État sécurisé non disponible.');
     var ev=await db(SECURE_PATH+'/events',a);
     secureDoc={state:st.data,events:ev.data||{}};
     stateEtag=st.etag; lset(CACHE_KEY,JSON.stringify(secureDoc));
@@ -1133,23 +1133,25 @@
   function parentStatus(txt){ $('adminState').textContent=txt; }
   function commitParent(fn){
     var a=authForParent();
-    if(!a || !canParent() || !secureDoc || !stateEtag || parentBusy || syncBusy || queue.length){
+    if(!a || !canParent() || !secureDoc || parentBusy || syncBusy || queue.length){
       bulle('Attends une connexion et une synchronisation complètes pour modifier les réglages.'); return false;
     }
     var previous=clone(S);
     try{ fn(); }catch(e){ S=previous;bulle("Modification impossible.");return false; }
-    S.rev=(S.rev||0)+1; S.updatedAt=Date.now(); S.by=DEV; S.schema=1;
+    S.rev=(secureDoc.state.rev||0)+1; S.updatedAt=Date.now(); S.by=DEV; S.schema=1;S.lastCommitId=eventId();
     var snapshot=stripSecrets(S), etag=stateEtag;
     parentBusy=true; parentStatus('Enregistrement…'); render();
     (async function(){
+      var confirmed=false;
       try{
-        await db(SECURE_PATH+'/state',a,{method:'PUT',headers:{'Content-Type':'application/json','If-Match':etag},body:JSON.stringify(snapshot)});
+        var headers={'Content-Type':'application/json'};if(etag)headers['If-Match']=etag;
+        await db(SECURE_PATH+'/state',a,{method:'PUT',headers:headers,body:JSON.stringify(snapshot)});confirmed=true;
         // Archive les événements déjà inclus dans le snapshot, sans enlever les identifiants
         // vus : un appareil qui réessaie un ancien envoi ne le comptabilisera pas deux fois.
         var archive={};Object.keys(secureDoc.events||{}).forEach(function(id){if(snapshot.applied&&snapshot.applied[id])archive[id]=null;});
         if(Object.keys(archive).length)try{await db(SECURE_PATH+'/events',a,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(archive)});}catch(e){}
         await readSecure(a); lastLive=Date.now(); setNet('live'); parentStatus('Réglages enregistrés.');
-      }catch(e){ secureDoc && rebuild(); parentStatus('Non enregistré : '+e.message); bulle('Réglages non enregistrés. Réessaie.'); }
+      }catch(e){ secureDoc && rebuild(); setNet('down'); if(confirmed){parentStatus('Enregistré sur Firebase ; confirmation locale en attente.');bulle('Enregistré ; attends la resynchronisation.');}else if(e.status===401||e.status===403||e.status===412){parentStatus('Modification refusée : '+e.message);bulle('Modification refusée. Attends la resynchronisation.');}else{parentStatus('Résultat incertain : vérifie les valeurs après reconnexion avant de réessayer.');bulle('Ne répète pas la modification avant la resynchronisation.');} }
       finally{ parentBusy=false; render(); refreshParent(); syncCycle(); }
     })();
     return true;
