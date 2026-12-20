@@ -11,14 +11,14 @@
       ".write": false
     },
     "tempsEcranSecureV1": {
-      ".read": "auth != null && (auth.uid === 'PARENT_UID' || auth.uid === 'CHILD_UID')",
+      ".read": "auth != null && (auth.uid === 'PARENT_UID' || auth.uid === 'CHILD_UID' || (auth.token.firebase.sign_in_provider === 'anonymous' && root.child('tempsEcranApprovedDevices').child(auth.uid).child('active').val() === true))",
       "state": {
         ".write": "auth != null && auth.uid === 'PARENT_UID' && newData.exists()",
         ".validate": "newData.hasChildren(['kids','rev','schema']) && newData.child('schema').val() === 1 && !newData.child('pin').exists() && newData.child('rev').isNumber() && (!data.exists() || newData.child('rev').val() === data.child('rev').val() + 1)"
       },
       "events": {
         "$event": {
-          ".write": "(auth != null && (auth.uid === 'PARENT_UID' || auth.uid === 'CHILD_UID') && !data.exists() && !root.child('tempsEcranSecureV1/state/applied').child($event).exists() && newData.exists() && root.child('tempsEcranSecureV1/state').exists() && $event.matches(/^[A-Za-z0-9_-]{8,100}$/)) || (auth != null && auth.uid === 'PARENT_UID' && data.exists() && !newData.exists() && root.child('tempsEcranSecureV1/state/applied').child($event).val() === true)",
+          ".write": "(auth != null && (auth.uid === 'PARENT_UID' || auth.uid === 'CHILD_UID' || (auth.token.firebase.sign_in_provider === 'anonymous' && root.child('tempsEcranApprovedDevices').child(auth.uid).child('active').val() === true)) && !data.exists() && !root.child('tempsEcranSecureV1/state/applied').child($event).exists() && newData.exists() && root.child('tempsEcranSecureV1/state').exists() && $event.matches(/^[A-Za-z0-9_-]{8,100}$/)) || (auth != null && auth.uid === 'PARENT_UID' && data.exists() && !newData.exists() && root.child('tempsEcranSecureV1/state/applied').child($event).val() === true)",
           ".validate": "newData.hasChildren(['kind','kid','device','at','localAt','offline','duration','runId'])",
           "kind": {
             ".validate": "newData.isString() && (newData.val() === 'screenStart' || newData.val() === 'screenStop' || newData.val() === 'hwStart' || newData.val() === 'hwStop' || newData.val() === 'forgot' || newData.val() === 'hwOffline' || newData.val() === 'deviceSeen')"
@@ -47,6 +47,49 @@
           "$other": {
             ".validate": false
           }
+        }
+      }
+    },
+    "tempsEcranPairRequests": {
+      ".read": "auth != null && auth.uid === 'PARENT_UID'",
+      "$uid": {
+        ".read": "auth != null && auth.token.firebase.sign_in_provider === 'anonymous' && auth.uid === $uid",
+        ".write": "(auth != null && auth.token.firebase.sign_in_provider === 'anonymous' && auth.uid === $uid && newData.exists() && root.child('tempsEcranApprovedDevices').child($uid).child('active').val() !== true) || (auth != null && auth.uid === 'PARENT_UID' && data.exists() && !newData.exists())",
+        ".validate": "newData.hasChildren(['code','device','at'])",
+        "code": {
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9]{6}$/)"
+        },
+        "device": {
+          ".validate": "newData.isString() && newData.val().matches(/^[A-Za-z0-9_-]{1,100}$/)"
+        },
+        "at": {
+          ".validate": "newData.isNumber() && newData.val() === now"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "tempsEcranApprovedDevices": {
+      ".read": "auth != null && auth.uid === 'PARENT_UID'",
+      "$uid": {
+        ".read": "auth != null && auth.token.firebase.sign_in_provider === 'anonymous' && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === 'PARENT_UID' && ((!newData.exists() && data.exists()) || (newData.exists() && root.child('tempsEcranPairRequests').child($uid).exists() && root.child('tempsEcranPairRequests').child($uid).child('at').val() > now - 600000 && newData.child('code').val() === root.child('tempsEcranPairRequests').child($uid).child('code').val() && newData.child('device').val() === root.child('tempsEcranPairRequests').child($uid).child('device').val()))",
+        ".validate": "newData.hasChildren(['active','code','device','at'])",
+        "active": {
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        },
+        "code": {
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9]{6}$/)"
+        },
+        "device": {
+          ".validate": "newData.isString() && newData.val().matches(/^[A-Za-z0-9_-]{1,100}$/)"
+        },
+        "at": {
+          ".validate": "newData.isNumber() && newData.val() === now"
+        },
+        "$other": {
+          ".validate": false
         }
       }
     }

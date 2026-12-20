@@ -8,11 +8,11 @@ class El{
 const dom=Object.fromEntries([...ids].map(id=>[id,new El(id)]));
 const local=new Map(),storage={getItem:k=>local.get(k)||null,setItem:(k,v)=>local.set(k,v)};
 const document={getElementById:id=>dom[id]||null,body:new El('body'),documentElement:new El(),createElement:()=>new El(),addEventListener(){},querySelectorAll(){return []},querySelector(){return new El()},visibilityState:'visible'};
-const context={console,document,localStorage:storage,window:null,navigator:{onLine:true},location:{protocol:'http:',href:'http://test.local'},getComputedStyle:()=>({fontSize:'40px',paddingLeft:'0',paddingRight:'0'}),setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){},Date,Math,JSON,Number,Array,Object,String,Promise,AbortController,TextEncoder,Uint8Array,confirm:()=>true,addEventListener(){},crypto:require('node:crypto').webcrypto,fetch:async()=>{throw new Error('test network not configured')},EventSource:class{addEventListener(){}close(){}}};
+const context={console,document,localStorage:storage,window:null,navigator:{onLine:false},location:{protocol:'http:',href:'http://test.local'},getComputedStyle:()=>({fontSize:'40px',paddingLeft:'0',paddingRight:'0'}),setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){},Date,Math,JSON,Number,Array,Object,String,Promise,AbortController,TextEncoder,Uint8Array,confirm:()=>true,addEventListener(){},crypto:require('node:crypto').webcrypto,fetch:async()=>{throw new Error('test network not configured')},EventSource:class{addEventListener(){}close(){}}};
 context.window=context;vm.createContext(context);
 let code=html.split('<script>').pop().split('</script>')[0];
 code=code.replace(/\}\)\(\);\s*$/,`globalThis.test={
- fresh,normalize,applyEvent,rebuild,rolloverAt,commitParent,resolveHomework,action,canParent,cleanState,signIn,syncCycle,readSecure,showLogin,clearParent,secureParentGate,submitLocalPin,showLocalPin,lockOnLeave,
+ fresh,normalize,applyEvent,rebuild,rolloverAt,commitParent,resolveHomework,action,canParent,cleanState,signIn,syncCycle,readSecure,showLogin,clearParent,secureParentGate,submitLocalPin,showLocalPin,lockOnLeave,beginAnonymous,refreshPair,showPair,refreshPairAdmin,changeApproval,
  allowSetup(){pinSetupAllowed=true;},getUnlocked(){return parentUnlocked;},
  setState(v){S=v;S.applied=S.applied||{};S.pendingHomework=S.pendingHomework||{};},
  getState(){return S;},setDoc(v){secureDoc=v;stateEtag='etag';},
@@ -20,7 +20,7 @@ code=code.replace(/\}\)\(\);\s*$/,`globalThis.test={
  getQueue(){return queue;},setQueue(v){queue=v;},getNet(){return netState;}
  };})();`);
 vm.runInContext(code,context,{filename:'index-inline.js'});
-const t=context.test;assert.ok(t);assert.equal(dom.ver.textContent,'V3.13');
+const t=context.test;context.navigator.onLine=true;assert.ok(t);assert.equal(dom.ver.textContent,'V3.14');
 const now=Date.now(),a=t.fresh();a.kids[0].dayLeft=30*60000;a.kids[0].tot.dayLeft=30*60000;a.kids[0].factor=1;
 function e(kind,at,options={}){return {kind,kid:0,at,localAt:at,device:'test',runId:'',duration:0,offline:false,...options}}
 t.setState(structuredClone(a));t.applyEvent(e('screenStart',now),'start');t.applyEvent(e('screenStop',now+60000,{runId:'start'}),'stop');assert.equal(t.getState().kids[0].dayLeft,29*60000);
@@ -38,7 +38,7 @@ t.setDoc({state:a,events:{}});t.setQueue([{id:'qstart',event:e('hwStart',now,{of
 let migrated=t.normalize({...structuredClone(a),pin:'1234'});assert.ok(!('pin' in migrated));
 console.log('PASS: startup, migration sans PIN, chronos, idempotence, droits parent, temps serveur, devoirs hors ligne, oubli, file locale.');
 
-;(async()=>{
+const networkTest=(async()=>{
  let legacy={...structuredClone(a),pin:'9999'},dbState=null,events={},etag=0,clock=now;
  const response=(status,data,tag)=>({ok:status<300,status,json:async()=>structuredClone(data),headers:{get:()=>tag}});
  context.fetch=async (url,opts={})=>{
@@ -48,6 +48,7 @@ console.log('PASS: startup, migration sans PIN, chronos, idempotence, droits par
    return response(200,{localId:role,idToken:role+'-token',refreshToken:role+'-refresh',expiresIn:'3600'});
   }
   if(p==='/tempsEcranParentAccess.json')return response(parent?200:403,null);
+  if(p==='/tempsEcranPairRequests.json'||p==='/tempsEcranApprovedDevices.json')return response(parent?200:403,null);
   if(p==='/legacy-key.json')return response(parent?200:403,legacy);
   if(p==='/tempsEcranSecureV1.json')return response(200,{state:dbState,events});
   if(p==='/tempsEcranSecureV1/state.json'){
@@ -83,9 +84,8 @@ console.log('PASS: startup, migration sans PIN, chronos, idempotence, droits par
  console.log('PASS: mocked Firebase login, legacy migration, offline upload/approval, snapshot, temporary parent logout.');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 
-;(async()=>{
- // Wait for the mocked Firebase tests to finish before sharing the same VM.
- for(let i=0;i<100;i++)await new Promise(r=>setImmediate(r));
+const pinTest=(async()=>{
+ await networkTest;
  const parent={uid:'parent-pin',role:'parent',idToken:'parent-token',refreshToken:'parent-refresh',expires:Date.now()+3600000};
  t.setParent(null);t.setAuth(parent);t.setNetLive();
  assert.equal(t.canParent(),false,'remembered parent locked on startup');
@@ -101,4 +101,59 @@ console.log('PASS: startup, migration sans PIN, chronos, idempotence, droits par
  t.secureParentGate();for(let i=0;i<5;i++){dom.localPinInput.value='0000';await t.submitLocalPin();}
  dom.localPinInput.value='7391';await t.submitLocalPin();assert.equal(t.canParent(),false,'throttle blocks further attempts');
  console.log('PASS: setup, hashed local PIN, wrong/right PIN, lock on close and background, throttling.');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+
+;(async()=>{
+ await pinTest;
+ let dbState={...structuredClone(a),schema:1,rev:1,applied:{},pendingHomework:{}},events={},requests={},approved={},calls=[];
+ const response=(status,data,tag)=>({ok:status<300,status,json:async()=>structuredClone(data),headers:{get:()=>tag}});
+ const anonUid='anonymous-device-test';
+ context.fetch=async (url,opts={})=>{
+  const u=new URL(url),p=u.pathname,m=opts.method||'GET',token=u.searchParams.get('auth');
+  const parent=token==='parent-token',anon=token==='anon-token';
+  calls.push(p);
+  if(p.endsWith('accounts:signUp'))return response(200,{localId:anonUid,idToken:'anon-token',refreshToken:'anon-refresh',expiresIn:'3600'});
+  if(p==='/tempsEcranPairRequests.json')return response(parent?200:403,requests);
+  if(p==='/tempsEcranApprovedDevices.json')return response(parent?200:403,approved);
+  if(p.startsWith('/tempsEcranPairRequests/')){
+   let uid=p.split('/').pop().replace('.json','');
+   if(m==='PUT'){if(!anon||uid!==anonUid||approved[uid])return response(403,null);requests[uid]={...JSON.parse(opts.body),at:Date.now()};}
+   if(m==='DELETE'){if(!parent)return response(403,null);delete requests[uid];return response(200,null);}
+   return response(parent||anon&&uid===anonUid?200:403,requests[uid]||null);
+  }
+  if(p.startsWith('/tempsEcranApprovedDevices/')){
+   let uid=p.split('/').pop().replace('.json','');
+   if(m==='PUT'){if(!parent||!requests[uid])return response(403,null);approved[uid]={...JSON.parse(opts.body),at:Date.now()};}
+   if(m==='DELETE'){if(!parent)return response(403,null);delete approved[uid];return response(200,null);}
+   return response(parent||anon&&uid===anonUid?200:403,approved[uid]||null);
+  }
+  if(p.startsWith('/tempsEcranSecureV1')){
+   if(!parent&&!(anon&&approved[anonUid]?.active))return response(403,null);
+   if(p==='/tempsEcranSecureV1/state.json')return response(200,dbState,'etag');
+   if(p==='/tempsEcranSecureV1/events.json')return response(200,events);
+   if(p.startsWith('/tempsEcranSecureV1/events/')){
+    let id=p.split('/').pop().replace('.json','');
+    if(m==='PUT')events[id]={...JSON.parse(opts.body),at:Date.now()};
+    return response(200,events[id]||null);
+   }
+  }
+  throw new Error('Unmocked '+p);
+ };
+ const par={uid:'parent-pin',role:'parent',idToken:'parent-token',refreshToken:'parent-refresh',expires:Date.now()+3600000};
+ t.clearParent();t.setParent(null);t.setAuth(par);let n=calls.length;await t.beginAnonymous();
+ assert.equal(calls.length,n,'adult session left untouched');assert.equal(t.getAuth().baseAuth.uid,'parent-pin');
+ t.setAuth(null);t.setSecureDoc(null);t.setQueue([]);
+ await t.beginAnonymous();assert.equal(t.getAuth().baseAuth.anonymous,true);assert.equal(t.getAuth().baseAuth.approved,false);
+ assert.match(requests[anonUid].code,/^[0-9]{6}$/);assert.equal(dom.pairCode.textContent,requests[anonUid].code);
+ assert.ok(!calls.includes('/tempsEcranSecureV1/state.json'),'no read attempt before approval');
+ t.action('screenStart',0);assert.equal(t.getQueue().length,0);
+ t.setParent(par);t.setNetLive();dom.parentModal.classList.add('open');await t.refreshPairAdmin();
+ await t.changeApproval(anonUid,requests[anonUid],true);assert.equal(approved[anonUid].active,true);assert.ok(!requests[anonUid]);
+ t.clearParent();t.showPair();await t.refreshPair(false);
+ for(let i=0;i<30;i++)await new Promise(r=>setImmediate(r));
+ assert.equal(t.getAuth().baseAuth.approved,true);assert.equal(t.getAuth().baseAuth.role,'child');assert.ok(calls.includes('/tempsEcranSecureV1/state.json'));
+ t.setParent(par);t.setNetLive();dom.parentModal.classList.add('open');await t.changeApproval(anonUid,approved[anonUid],false);assert.ok(!approved[anonUid]);
+ t.clearParent();await t.syncCycle();for(let i=0;i<30;i++)await new Promise(r=>setImmediate(r));
+ assert.equal(t.getAuth().baseAuth.approved,false);
+ console.log('PASS: anonymous signup, no family read before approval, parent pairing, child sync, revocation, adult session unchanged.');
 })().catch(e=>{console.error(e);process.exitCode=1;});
