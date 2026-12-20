@@ -458,6 +458,19 @@
     </div>
   </div>
 </div>
+<!-- Association d'un appareil enfant -->
+<div class="modal" id="pairModal">
+  <div class="card" style="max-width:380px">
+    <h2>Appareil enfant <button class="x" data-close="pairModal">×</button></h2>
+    <div class="stack">
+      <div class="note" id="pairNote"></div>
+      <div id="pairCode" style="font-size:36px;font-weight:700;letter-spacing:5px;text-align:center;padding:12px 0" aria-live="polite">— — —</div>
+      <button class="btn plus" id="pairRetry">Demander un nouveau code</button>
+      <button class="btn" id="pairParentLogin">Connexion parent</button>
+      <div class="err" id="pairErr" aria-live="polite"></div>
+    </div>
+  </div>
+</div>
 <!-- Code local de l'appareil parent -->
 <div class="modal" id="localPinModal">
   <div class="card" style="max-width:340px">
@@ -600,6 +613,12 @@
       <button class="btn" id="authLogout">Déconnecter cet appareil</button>
       <h3>Devoirs hors ligne à valider</h3>
       <div class="stack" id="pendingHomework"></div>
+      <h3>Appareils enfants</h3>
+      <div class="note" id="pairAdminStatus">N’autorise que les appareils que tu connais.</div>
+      <button class="btn" id="pairAdminRefresh">Actualiser les demandes</button>
+      <div class="stack" id="pairRequests"></div>
+      <h3>Appareils autorisés</h3>
+      <div class="stack" id="pairApproved"></div>
     </div>
 
     <div class="sec2">
@@ -628,7 +647,7 @@
 
 <script>
 (function(){
-  var VERSION = '3.13';
+  var VERSION = '3.14';
   var KEY  = 'tempsEcran_state';
   var SKEY = 'tempsEcran_sync';
   var DKEY = 'tempsEcran_device';
@@ -950,6 +969,154 @@
     catch(e){ if (e.status!==401 && e.status!==403) throw e; await db(SECURE_PATH,a); }
     return a;
   }
+  // ---------- V3.14 : association d'un appareil enfant sans e-mail ----------
+  // Les personnes non approuvées ne peuvent lire ni le journal ni les réglages.
+  // Une demande est lisible seulement par son auteur et le parent ; l'autorisation
+  // est attachée au UID Firebase, pas au code d'association.
+  var PAIR_PATH='tempsEcranPairRequests',APPROVED_PATH='tempsEcranApprovedDevices';
+  var pairBusy=false,pairCreating=false,pairAdminBusy=false,pairGeneration=0,pairTimer=0;
+  var pairReq={},approvedDevices={},pairActionBusy=false;
+  async function signInAnonymous(){
+    var r=await fetchTimed('https://identitytoolkit.googleapis.com/v1/accounts:signUp?key='+encodeURIComponent(FIREBASE_API_KEY),{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({returnSecureToken:true})
+    });
+    var d=await r.json();
+    if(!r.ok||!d.localId||!d.refreshToken)throw authError('Connexion anonyme indisponible. Réessaie lorsque l’appareil est connecté.',r.status);
+    return {uid:d.localId,idToken:d.idToken,refreshToken:d.refreshToken,expires:Date.now()+Number(d.expiresIn)*1000,role:'child',anonymous:true,approved:false};
+  }
+  function randomPairCode(){
+    var buf=new Uint32Array(1);crypto.getRandomValues(buf);
+    return String(buf[0]%1000000).padStart(6,'0');
+  }
+  function showPair(note){
+    $('pairNote').textContent=note||'Cet appareil doit être autorisé une seule fois depuis les réglages d’un appareil parent.';
+    $('pairCode').textContent='— — —';
+    $('pairErr').textContent='';
+    open('pairModal');
+  }
+  function showPairRequest(req){
+    $('pairCode').textContent=req.code;
+    $('pairNote').textContent='Sur l’appareil parent, ouvre les réglages → Appareils enfants, puis autorise le code ci-dessus. Il expire après 10 minutes.';
+    $('pairErr').textContent='';
+  }
+  async function createPairRequest(a){
+    if(!a||!a.anonymous||a!==baseAuth||a.approved||pairCreating)return;
+    pairCreating=true;var gen=pairGeneration;
+    try{
+      var code=randomPairCode();
+      await db(PAIR_PATH+'/'+a.uid,a,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:code,device:DEV,at:{'.sv':'timestamp'}})});
+      if(a!==baseAuth||gen!==pairGeneration||parentAuth)return;
+      showPairRequest({code:code});
+    }catch(e){if(gen===pairGeneration)$('pairErr').textContent=e.message||'Impossible de demander l’autorisation.';}
+    finally{pairCreating=false;}
+  }
+  async function refreshPair(createIfMissing){
+    var a=baseAuth,gen=pairGeneration;
+    if(!a||!a.anonymous||pairBusy||parentAuth||navigator.onLine===false)return;
+    pairBusy=true;
+    try{
+      var approved=await db(APPROVED_PATH+'/'+a.uid,a);
+      if(a!==baseAuth||gen!==pairGeneration||parentAuth)return;
+      if(approved.data&&approved.data.active===true){
+        a.approved=true;storeBaseAuth();close('pairModal');syncCycle();return;
+      }
+      var wasApproved=!!a.approved;
+      a.approved=false;storeBaseAuth();stopStream();setNet('off');
+      var req=await db(PAIR_PATH+'/'+a.uid,a);
+      if(a!==baseAuth||gen!==pairGeneration||parentAuth)return;
+      if(!$('pairModal').classList.contains('open'))return;
+      if(req.data&&req.data.at>Date.now()-600000)showPairRequest(req.data);
+      else if(createIfMissing&&!wasApproved)await createPairRequest(a);
+      else{
+        $('pairCode').textContent='— — —';
+        $('pairNote').textContent=wasApproved?'Cet appareil n’est plus autorisé. Demande l’autorisation au parent.':'Le code a expiré. Demande un nouveau code.';
+      }
+    }catch(e){if(a===baseAuth&&gen===pairGeneration)$('pairErr').textContent=e.message||'Connexion impossible.';}
+    finally{pairBusy=false;}
+  }
+  async function beginAnonymous(){
+    if(baseAuth||pairBusy)return;
+    showPair('Connexion automatique de l’appareil enfant…');
+    if(navigator.onLine===false){$('pairErr').textContent='Connecte cet appareil à Internet pour l’associer.';return;}
+    var gen=pairGeneration;pairBusy=true;
+    try{
+      var a=await signInAnonymous();
+      if(gen!==pairGeneration||baseAuth)return;
+      baseAuth=a;storeBaseAuth();
+    }catch(e){$('pairErr').textContent=e.message||'Connexion impossible.';}
+    finally{pairBusy=false;}
+    if(gen===pairGeneration&&baseAuth&&baseAuth.anonymous)await refreshPair(true);
+  }
+  $('pairRetry').addEventListener('click',function(){
+    if(!baseAuth){beginAnonymous();return;}
+    refreshPair(false).then(function(){if(baseAuth&&baseAuth.anonymous&&!baseAuth.approved)createPairRequest(baseAuth);});
+  });
+  $('pairParentLogin').addEventListener('click',function(){
+    pairGeneration++;close('pairModal');showLogin('device');
+  });
+  async function refreshPairAdmin(){
+    var a=authForParent();
+    if(!a||!canParent()||pairAdminBusy||!$('parentModal').classList.contains('open'))return;
+    pairAdminBusy=true;
+    try{
+      var values=await Promise.all([db(PAIR_PATH,a),db(APPROVED_PATH,a)]);
+      if(!canParent()||!$('parentModal').classList.contains('open'))return;
+      pairReq=values[0].data||{};approvedDevices=values[1].data||{};drawPairAdmin();
+    }catch(e){$('pairAdminStatus').textContent='Association indisponible : '+(e.message||'Firebase non accessible.');}
+    finally{pairAdminBusy=false;}
+  }
+  function drawPairAdmin(){
+    var requests=$('pairRequests'),list=$('pairApproved');requests.replaceChildren();list.replaceChildren();
+    var pending=Object.keys(pairReq).filter(function(uid){var r=pairReq[uid];return r&&r.at>Date.now()-600000&&!(approvedDevices[uid]&&approvedDevices[uid].active);});
+    if(!pending.length)requests.textContent='Aucun appareil en attente.';
+    pending.sort(function(a,b){return pairReq[b].at-pairReq[a].at;}).forEach(function(uid){
+      var req=pairReq[uid],row=document.createElement('div'),lab=document.createElement('div'),btn=document.createElement('button');
+      row.className='stack';lab.textContent='Code '+req.code+' · appareil '+req.device;
+      btn.className='btn plus';btn.textContent='Autoriser '+req.code;
+      if(pending.some(function(other){return other!==uid&&pairReq[other].code===req.code;})){btn.disabled=true;btn.textContent='Code en double · en demander un nouveau';}
+      btn.addEventListener('click',function(){changeApproval(uid,req,true);});row.append(lab,btn);requests.append(row);
+    });
+    var approved=Object.keys(approvedDevices).filter(function(uid){return approvedDevices[uid]&&approvedDevices[uid].active;});
+    if(!approved.length)list.textContent='Aucun appareil associé sans e-mail.';
+    approved.forEach(function(uid){
+      var info=approvedDevices[uid],row=document.createElement('div'),lab=document.createElement('div'),btn=document.createElement('button');
+      row.className='stack';
+      var device=S.devices&&Object.prototype.hasOwnProperty.call(S.devices,info.device)&&S.devices[info.device];
+      lab.textContent=(device?device.name:'Appareil '+info.device)+' · code '+info.code;
+      btn.className='btn';btn.textContent='Retirer l’autorisation';
+      btn.addEventListener('click',function(){changeApproval(uid,info,false);});row.append(lab,btn);list.append(row);
+    });
+    $('pairAdminStatus').textContent='N’autorise que le code affiché sur un appareil que tu connais.';
+  }
+  async function changeApproval(uid,info,allow){
+    var a=authForParent(),generation=parentSessionGeneration;
+    if(!a||!canParent()||pairActionBusy)return;
+    if(!confirm(allow?'Autoriser l’appareil affichant le code '+info.code+' ?':'Retirer l’accès de cet appareil ?'))return;
+    pairActionBusy=true;
+    try{
+      if(allow){
+        var current=await db(PAIR_PATH+'/'+uid,a);
+        if(!current.data||current.data.code!==info.code||current.data.at<Date.now()-600000){throw new Error('Cette demande a expiré ou a changé.');}
+        if(generation!==parentSessionGeneration||!canParent())return;
+        await db(APPROVED_PATH+'/'+uid,a,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({active:true,code:info.code,device:info.device,at:{'.sv':'timestamp'}})});
+        // L'autorisation est déjà créée ; une demande non effacée ne donne aucun droit.
+        try{await db(PAIR_PATH+'/'+uid,a,{method:'DELETE'});}catch(e){}
+      }else{
+        await db(APPROVED_PATH+'/'+uid,a,{method:'DELETE'});
+      }
+      $('pairAdminStatus').textContent=allow?'Appareil autorisé.':'Autorisation retirée.';
+      await refreshPairAdmin();
+    }catch(e){$('pairAdminStatus').textContent=e.message||'Impossible de modifier l’autorisation.';}
+    finally{pairActionBusy=false;}
+  }
+  $('pairAdminRefresh').addEventListener('click',refreshPairAdmin);
+  // L'approbation et le journal ont des droits différents. La vérification
+  // reste active sur un appareil non approuvé, sans essayer de lire les données.
+  setInterval(function(){
+    if(baseAuth&&baseAuth.anonymous&&!baseAuth.approved&&!parentAuth&&$('pairModal').classList.contains('open'))refreshPair(false);
+    if($('parentModal').classList.contains('open')&&canParent()&&Date.now()-pairTimer>15000){pairTimer=Date.now();refreshPairAdmin();}
+  },5000);
+
   // Verrou d'interface local, indépendant des autorisations Firebase.
   // Le code n'est jamais synchronisé ; le stockage ne contient qu'un dérivé salé.
   function pinRecord(){
@@ -1059,12 +1226,12 @@
       if((mode==='parent'||mode==='pinReset')&&a.role!=='parent')throw new Error('Ce compte n’a pas les droits parentaux.');
       if(mode==='pinReset'){
         if(!baseAuth||baseAuth.uid!==a.uid)throw new Error('Utilise le compte parent mémorisé sur cet appareil.');
-        baseAuth=a;storeBaseAuth();close('pinModal');pinSetupAllowed=true;showLocalPin('setup');return;
+        pairGeneration++;baseAuth=a;storeBaseAuth();close('pinModal');pinSetupAllowed=true;showLocalPin('setup');return;
       }
       var remembered=a.role==='parent'&&mode==='device'&&$('authRemember').checked;
       if(a.role==='parent'&&!remembered){parentAuth=a;parentActivity=Date.now();}
-      else{baseAuth=a;storeBaseAuth();}
-      $('authPassword').value='';close('pinModal');
+      else{pairGeneration++;baseAuth=a;storeBaseAuth();}
+      $('authPassword').value='';close('pinModal');close('pairModal');
       await syncCycle();
       if(remembered){
         if(!pinRecord()){pinSetupAllowed=true;showLocalPin('setup');}
@@ -1081,12 +1248,14 @@
       return;
     }
     if(canParent()){parentActivity=Date.now();openParent();return;}
-    showLogin(baseAuth?'parent':'device');
+    if(!baseAuth){beginAnonymous();return;}
+    if(baseAuth.anonymous&&!baseAuth.approved){showPair();refreshPair(true);return;}
+    showLogin('parent');
   }
   $('authLogout').addEventListener('click',function(){
     if(parentBusy || syncBusy || queue.length){ bulle('Attends la fin de la synchronisation avant de changer de compte.'); return; }
     if(!confirm('Déconnecter cet appareil ?')) return;
-    baseAuth=null; storeBaseAuth(); clearParent(); setNet('off'); showLogin('device');
+    pairGeneration++;baseAuth=null; storeBaseAuth(); clearParent(); setNet('off'); beginAnonymous();
   });
   function stripSecrets(s){ var t=clone(s); delete t.pin; return t; }
   function eventId(){
@@ -1163,7 +1332,7 @@
     });
   }
   function action(kind,i,extra){
-    if(!secureDoc || !secureDoc.state || !authForRead()){ bulle('Connecte d’abord cet appareil pour initialiser les données.'); return; }
+    if(!secureDoc || !secureDoc.state || !authForRead() || (baseAuth&&baseAuth.anonymous&&!baseAuth.approved&&!parentAuth)){ bulle('Cet appareil doit d’abord être autorisé.'); if(baseAuth&&baseAuth.anonymous&&!baseAuth.approved){showPair();refreshPair(true);} return; }
     if(parentBusy){ bulle('Réglages en cours d’enregistrement. Réessaie.'); return; }
     var k=S.kids[i], e={kind:kind,kid:i,device:DEV,localAt:Date.now(),offline:!isOnline(),duration:0,runId:''};
     Object.assign(e,extra||{});
@@ -1217,6 +1386,7 @@
   async function syncCycle(){
     var a=authForRead();
     if(!a || syncBusy || parentBusy || navigator.onLine===false){ if(!a)setNet('off'); return; }
+    if(a.anonymous&&!a.approved){if($('pairModal').classList.contains('open'))refreshPair(false);return;}
     syncBusy=true; pendingRefresh=false; if(netState!=='live')setNet('wait');
     try{
       await readSecure(a);
@@ -1226,6 +1396,7 @@
       startStream(a);
     }catch(e){
       syncError=e.message||'Connexion impossible'; setNet('down');
+      if(a.anonymous&&(e.status===401||e.status===403)){a.approved=false;storeBaseAuth();stopStream();showPair('L’accès de cet appareil doit être réautorisé.');refreshPair(false);}
       if(queue.length){ queue.forEach(function(q){q.event.offline=true;});writeQueue();rebuild();render(); }
       $('authErr').textContent=syncError;
     }finally{ syncBusy=false; paintSyn(); if(pendingRefresh && !parentBusy) setTimeout(syncCycle,0); }
@@ -1318,11 +1489,11 @@
     }catch(e){setNet('down');}
     finally{streamConnectBusy=false;}
   }
-  function reveil(){syncCycle();verifMaj(false);}
-  window.addEventListener('online',syncCycle);
+  function reveil(){if(!baseAuth&&!parentAuth)beginAnonymous();else if(baseAuth&&baseAuth.anonymous&&!baseAuth.approved&&!parentAuth){showPair();refreshPair(true);}else syncCycle();verifMaj(false);}
+  window.addEventListener('online',function(){if(!baseAuth&&!parentAuth)beginAnonymous();else if(baseAuth&&baseAuth.anonymous&&!baseAuth.approved&&!parentAuth){showPair();refreshPair(true);}else syncCycle();});
   window.addEventListener('offline',function(){stopStream();setNet('down');});
   setInterval(function(){
-    if(authForRead()&&(queue.length||!stream||Date.now()-lastLive>70000||Date.now()-streamStarted>45*60000)){
+    if(authForRead()&&!(baseAuth&&baseAuth.anonymous&&!baseAuth.approved&&!parentAuth)&&(queue.length||!stream||Date.now()-lastLive>70000||Date.now()-streamStarted>45*60000)){
       if(Date.now()-lastLive>70000||Date.now()-streamStarted>45*60000)stopStream();
       syncCycle();
     }
@@ -2386,6 +2557,7 @@
     $('localPinChange').style.display=baseAuth&&baseAuth.role==='parent'?'':'none';
     $('haUrl').value=ha.url;haPaint();
     open('parentModal');
+    refreshPairAdmin();
   }
 
   // ---------- Home Assistant : réglages ----------
@@ -2465,7 +2637,7 @@
   paintNet();
   if(secureDoc&&secureDoc.state) rebuild();
   render();
-  if(baseAuth) syncCycle(); else showLogin('device');
+  if(baseAuth){if(baseAuth.anonymous&&!baseAuth.approved){showPair();refreshPair(true);}else syncCycle();}else beginAnonymous();
   setInterval(render,250);
   setTimeout(function(){ verifMaj(false); },2500);   // laisse la synchro démarrer d'abord
 })();
