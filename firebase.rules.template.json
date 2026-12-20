@@ -1,0 +1,54 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "LEGACY_FAMILY_PATH": {
+      ".read": "auth != null && auth.uid === 'PARENT_UID'",
+      ".write": false
+    },
+    "tempsEcranParentAccess": {
+      ".read": "auth != null && auth.uid === 'PARENT_UID'",
+      ".write": false
+    },
+    "tempsEcranSecureV1": {
+      ".read": "auth != null && (auth.uid === 'PARENT_UID' || auth.uid === 'CHILD_UID')",
+      "state": {
+        ".write": "auth != null && auth.uid === 'PARENT_UID' && newData.exists()",
+        ".validate": "newData.hasChildren(['kids','rev','schema']) && newData.child('schema').val() === 1 && !newData.child('pin').exists() && newData.child('rev').isNumber() && (!data.exists() || newData.child('rev').val() === data.child('rev').val() + 1)"
+      },
+      "events": {
+        "$event": {
+          ".write": "(auth != null && (auth.uid === 'PARENT_UID' || auth.uid === 'CHILD_UID') && !data.exists() && !root.child('tempsEcranSecureV1/state/applied').child($event).exists() && newData.exists() && root.child('tempsEcranSecureV1/state').exists() && $event.matches(/^[A-Za-z0-9_-]{8,100}$/)) || (auth != null && auth.uid === 'PARENT_UID' && data.exists() && !newData.exists() && root.child('tempsEcranSecureV1/state/applied').child($event).val() === true)",
+          ".validate": "newData.hasChildren(['kind','kid','device','at','localAt','offline','duration','runId'])",
+          "kind": {
+            ".validate": "newData.isString() && (newData.val() === 'screenStart' || newData.val() === 'screenStop' || newData.val() === 'hwStart' || newData.val() === 'hwStop' || newData.val() === 'forgot' || newData.val() === 'hwOffline' || newData.val() === 'deviceSeen')"
+          },
+          "kid": {
+            ".validate": "newData.isNumber() && (newData.val() === 0 || newData.val() === 1)"
+          },
+          "device": {
+            ".validate": "newData.isString() && newData.val().matches(/^[A-Za-z0-9_-]{1,100}$/)"
+          },
+          "at": {
+            ".validate": "newData.isNumber() && newData.val() === now"
+          },
+          "localAt": {
+            ".validate": "newData.isNumber() && newData.val() >= 0"
+          },
+          "offline": {
+            ".validate": "newData.isBoolean()"
+          },
+          "duration": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 86400000"
+          },
+          "runId": {
+            ".validate": "newData.isString() && newData.val().matches(/^[A-Za-z0-9_-]{0,100}$/)"
+          },
+          "$other": {
+            ".validate": false
+          }
+        }
+      }
+    }
+  }
+}
